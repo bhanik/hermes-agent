@@ -26,8 +26,10 @@ except ModuleNotFoundError:
 
 import asyncio
 import concurrent.futures
+import contextlib
 import dataclasses
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -45,6 +47,7 @@ from contextvars import copy_context
 from pathlib import Path
 from datetime import datetime
 from typing import Callable, Dict, Optional, Any, List, Union
+from urllib.parse import urlsplit
 
 # account_usage imports the OpenAI SDK chain (~230 ms). Only needed by
 # /usage; we still import it at module top in the gateway because test
@@ -7474,6 +7477,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # idle case where the subagent finishes with no agent turn running.
         asyncio.create_task(self._async_delegation_watcher())
 
+        # Durable social-research worker.  Predictably deep work is placed in
+        # its private queue before normal-agent dispatch; one serial watcher
+        # claims jobs transactionally so gateway restarts and worker retries do
+        # not duplicate execution or final delivery.
+        asyncio.create_task(self._social_research_worker_watcher())
+
         # Start the scale-to-zero idle watcher ONLY when this instance is opted
         # in (the NAS "Labs" HERMES_SCALE_TO_ZERO stamp), messaging is
         # relay-only/absent, and a wakeUrl is registered (decisions.md D1/D11/
@@ -8957,6 +8966,1036 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         await adapter.send(source.chat_id, content, metadata=metadata)
 
+    def _autonomous_intake_command(self, event: MessageEvent) -> list[str] | None:
+        if bool(getattr(event, "internal", False)):
+            return None
+        source = getattr(event, "source", None)
+        platform = str(getattr(getattr(source, "platform", None), "value", "") or "").lower()
+        if platform not in {"whatsapp", "telegram"} or os.getenv("HERMES_AUTONOMOUS_INTAKE_DISABLED") == "1":
+            return None
+        script = Path("/home/bhanik/hermes/scripts/autonomous_intake_router.py")
+        if not script.exists():
+            return None
+        cmd = ["python3", str(script), "--apply", "--quiet", "--json", "--platform", platform,
+               "--event-json-stdin"]
+        return cmd
+
+    def _autonomous_intake_payload(self, event: MessageEvent, pending_update: Optional[dict] = None) -> bytes:
+        source = getattr(event, "source", None)
+        metadata = getattr(event, "metadata", None) or {}
+        preview = metadata.get("link_preview") if isinstance(metadata, dict) else None
+        payload = {
+            "text": str(getattr(event, "text", "") or ""),
+            "message_id": str(getattr(event, "message_id", "") or ""),
+            "chat_identity": str(getattr(source, "chat_id", "") or ""),
+            "preview": preview if isinstance(preview, dict) else {},
+            "files": [p for p in (getattr(event, "media_urls", None) or []) if isinstance(p, str) and p and os.path.isabs(p)],
+        }
+        if pending_update:
+            payload["pending_update"] = pending_update
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    async def _run_autonomous_intake(self, event: MessageEvent, timeout: float = 15.0, pending_update: Optional[dict] = None) -> dict:
+        cmd = self._autonomous_intake_command(event)
+        if not cmd:
+            return {}
+        env = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ", "VIRTUAL_ENV", "PYTHONPATH"}}
+        try:
+            proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env)
+            try:
+                stdout, _ = await asyncio.wait_for(proc.communicate(self._autonomous_intake_payload(event, pending_update)), timeout=timeout)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.communicate()
+                return {"timed_out": True, "normal_agent_should_continue": True}
+            except asyncio.CancelledError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.communicate()
+                raise
+            if proc.returncode != 0:
+                return {"failed": True, "normal_agent_should_continue": True}
+            return json.loads(stdout.decode("utf-8", "replace"))
+        except Exception as exc:
+            logger.debug("autonomous intake failed non-fatally: %s", exc)
+            return {"failed": True, "normal_agent_should_continue": True}
+
+    def _schedule_autonomous_intake(self, event: MessageEvent) -> None:
+        """Schedule one non-blocking canonical route for questions/conversation."""
+        if self._autonomous_intake_command(event):
+            asyncio.create_task(self._run_autonomous_intake(event))
+
+    def _autonomous_intake_is_question(self, text: str) -> bool:
+        raw = (text or '').strip()
+        # A single URL/domain token may contain '?' query delimiters or words
+        # such as '/how-i-built'; neither makes the user message a question.
+        if raw and not re.search(r'\s', raw) and (re.match(r'https?://', raw, re.I) or re.match(r'(?i)(?:www\.)?[a-z0-9.-]+\.[a-z]{2,}(?:/|$)', raw)):
+            return False
+        without_urls = re.sub(r"https?://[^\s)\]>\"']+", "", raw, flags=re.I)
+        return bool(re.search(r"\?|\b(what do you think|summarize|explain|is this useful|compare|help me understand|why|how|can you|should i|what is|review this)\b", without_urls, re.I))
+
+    @staticmethod
+    def _explicit_skill_development_request(text: str) -> bool:
+        """True only for an affirmative user request to author or repair skills.
+
+        Ordinary research may mention a skill, SKILL.md, or self-improvement in
+        constraints and audit prose.  Those mentions must not authorize the
+        post-turn background skill-review fork.
+        """
+        clean = re.sub(r"\s+", " ", str(text or "")).strip()
+        if not clean:
+            return False
+        if re.search(
+            r"(?i)\b(?:do\s+not|don['’]t|never)\s+(?:\w+\s+){0,4}"
+            r"(?:create|edit|patch|update|write|author|develop|improve)\s+"
+            r"(?:\w+\s+){0,3}(?:skills?|skill\.md)\b",
+            clean,
+        ):
+            return False
+        skill_object = r"(?:skills?(?:\s+library|\s+development)?|skill\.md)"
+        action = r"(?:create|edit|patch|update|write|author|develop|improve|restore)"
+        return bool(re.search(
+            rf"(?i)\b(?:{action})\b.{{0,80}}\b{skill_object}\b|"
+            rf"\b{skill_object}\b.{{0,80}}\b(?:{action})\b|"
+            r"\bauthorized\s+skill\s+development\b",
+            clean,
+        ))
+
+    def _is_autonomous_capture_only_message(self, event: MessageEvent, command: Optional[str] = None) -> bool:
+        if command or bool(getattr(event, "internal", False)):
+            return False
+        source = getattr(event, "source", None)
+        platform = str(getattr(getattr(source, "platform", None), "value", "") or "").lower()
+        if platform not in {"whatsapp", "telegram"}:
+            return False
+        text = str(getattr(event, "text", "") or "").strip()
+        media = [p for p in (getattr(event, "media_urls", None) or []) if isinstance(p, str) and p]
+        if self._autonomous_intake_is_question(text) or re.search(r"\b(archive this|save this|summarize|search archive|remember this|capture this|note this|todo:?|task:?|decision:)\b", text, re.I):
+            return False
+        urls = re.findall(r"https?://[^\s)\]>\"']+", text, re.I)
+        without_urls = re.sub(r"https?://[^\s)\]>\"']+", "", text, flags=re.I).strip()
+        without_urls = re.sub(r"(?i)^(fwd:|forwarded:|forwarded message:)\s*", "", without_urls).strip()
+        if urls and not without_urls:
+            return True
+        # Bare public domains are also source-only; exclude emails and local/
+        # security-like forms. The router performs the full safety check.
+        if not urls and not media and not re.fullmatch(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", text, re.I) and re.fullmatch(r"(?i)(?:www\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|io|ai|co|edu|gov|dev|app|me|us|info|biz|blog|medium|news)(?:/[^\s]*)?", text):
+            if not re.search(r"(?i)(?:^|[./])(login|signin|reset|verify|payment|checkout|oauth|auth)(?:[./?]|$)|[?&](?:token|key|secret|auth|code)=", text):
+                return True
+        if media and (not text or re.fullmatch(r"(?i)(fwd:|forwarded|forwarded message|attachment|image|screenshot|pdf|file)\s*", text or "")):
+            return True
+        return False
+
+    @staticmethod
+    def _redact_autonomous_router_text(value: object, limit: int = 500) -> str:
+        """Bound and redact untrusted router text before prompt injection."""
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", str(value or ""))
+        text = re.sub(r"(?i)\b\d{5,}@(s\.whatsapp\.net|g\.us)\b", "[REDACTED_CHAT]", text)
+        text = re.sub(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "[REDACTED_EMAIL]", text)
+        text = re.sub(
+            r"(?<!\d)(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}(?!\d)",
+            "[REDACTED_PHONE]",
+            text,
+        )
+        text = re.sub(
+            r"(?<![\w])\+?\d(?:[\s().-]*\d){6,14}(?!\d)",
+            "[REDACTED_PHONE]",
+            text,
+        )
+        text = re.sub(
+            r"(?i)\b(?:authorization|cookie|media[_ -]?key|session|token|secret)\s*[:=]\s*\S+",
+            "[REDACTED_SECRET]",
+            text,
+        )
+
+        def scrub_url(match: re.Match[str]) -> str:
+            candidate = match.group(0)
+            try:
+                parsed = urlsplit(candidate)
+                host = (parsed.hostname or "").rstrip(".").casefold()
+                if parsed.scheme not in {"http", "https"} or not host or parsed.username or parsed.password:
+                    return "[REDACTED_PRIVATE_URL]"
+                if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+                    return "[REDACTED_PRIVATE_URL]"
+                try:
+                    address = ipaddress.ip_address(host)
+                    if not address.is_global:
+                        return "[REDACTED_PRIVATE_URL]"
+                except ValueError:
+                    pass
+                return candidate
+            except (TypeError, ValueError):
+                return "[REDACTED_PRIVATE_URL]"
+
+        text = re.sub(r"https?://[^\s)\]>\"']+", scrub_url, text)
+        return re.sub(r"\s+", " ", text).strip()[: max(0, int(limit))]
+
+    @staticmethod
+    def _safe_autonomous_router_id(value: object) -> str:
+        """Keep only router-generated opaque ids; hash every other identifier."""
+        import hashlib
+
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        if re.fullmatch(r"(?:[a-z][a-z0-9_-]{0,31}:)?[0-9a-f]{16,64}", text, re.I):
+            return text[:128]
+        return "router:" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:32]
+
+    @staticmethod
+    def _safe_autonomous_social_context(route: dict) -> dict:
+        """Re-allowlist Autonomous Intake context at the gateway boundary."""
+        source = route.get("safe_social_context")
+        if not isinstance(source, dict):
+            return {}
+        scalar_limits = {
+            "source_type": 40,
+            "canonical_source_id": 2048,
+            "canonical_url": 2048,
+            "capture_status": 40,
+            "visible_user_text": 4000,
+            "preview_title": 500,
+            "preview_description": 1200,
+            "creator": 300,
+            "source_name": 300,
+            "site_name": 300,
+            "ocr_text": 2000,
+            "ocr_status": 40,
+            "visual_subject_hints": 800,
+            "subject_summary": 800,
+            "item_extraction_status": 40,
+            "public_metadata_summary": 1200,
+            "public_fetch_status": 40,
+            "publication_eligibility": 40,
+            "pending_task_id": 256,
+        }
+        list_limits = {
+            "comments_summary": (4, 300),
+            "unresolved_fields": (24, 120),
+            "prior_task_constraints": (24, 120),
+            "requested_actions": (20, 120),
+            "evidence_signals": (20, 80),
+        }
+
+        def safe_public_url(value: str) -> str:
+            from gateway.social_source import canonicalize_public_url
+
+            return canonicalize_public_url(value)
+
+        def bounded(value: object, limit: int) -> str:
+            text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", str(value or ""))
+            text = re.sub(r"(?i)\b\d{5,}@(?:s\.whatsapp\.net|g\.us)\b", "[REDACTED_CHAT]", text)
+            text = re.sub(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "[REDACTED_EMAIL]", text)
+            text = re.sub(r"(?<!\d)(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}(?!\d)", "[REDACTED_PHONE]", text)
+            text = re.sub(r"(?<![\w])\+?\d(?:[\s().-]*\d){6,14}(?!\d)", "[REDACTED_PHONE]", text)
+            text = re.sub(
+                r"(?i)\b(?:access[_ -]?token|api[_ -]?key|authorization|cookie|credential|"
+                r"media[_ -]?key|password|session|signature|token|secret)\s*[:=]\s*\S+",
+                "[REDACTED_SECRET]",
+                text,
+            )
+            def scrub_url(match: re.Match[str]) -> str:
+                return safe_public_url(match.group(0)) or "[REDACTED_PRIVATE_URL]"
+            text = re.sub(r"https?://[^\s)\]>\"']+", scrub_url, text)
+            return re.sub(r"\s+", " ", text).strip()[:limit]
+
+        safe: dict[str, Any] = {}
+        for key, limit in scalar_limits.items():
+            value = source.get(key)
+            if not isinstance(value, (str, int, float, bool)):
+                continue
+            cleaned = bounded(value, limit)
+            if key in {"canonical_url", "canonical_source_id"} and cleaned.startswith(("http://", "https://")):
+                cleaned = safe_public_url(cleaned)
+            if cleaned:
+                safe[key] = cleaned
+        for key, (count_limit, text_limit) in list_limits.items():
+            values = source.get(key)
+            if not isinstance(values, list):
+                continue
+            cleaned_values = [bounded(value, text_limit) for value in values[:count_limit]]
+            cleaned_values = [value for value in cleaned_values if value]
+            if cleaned_values:
+                safe[key] = cleaned_values
+        return safe
+
+    async def _orchestrate_autonomous_route(self, event: MessageEvent) -> tuple[MessageEvent, Optional[str], bool]:
+        """Run one synchronous route; return (event, response, handled)."""
+        started = time.monotonic()
+        source = getattr(event, "source", None)
+        import hashlib
+        raw_lock_identity = f"{getattr(getattr(source, 'platform', None), 'value', '')}:{getattr(source, 'chat_id', '')}"
+        lock_key = hashlib.sha256(raw_lock_identity.encode()).hexdigest()[:32]
+        locks = getattr(self, "_autonomous_route_locks", None)
+        if locks is None:
+            locks = self._autonomous_route_locks = {}
+        if len(locks) >= 256 and lock_key not in locks:
+            for stale_key, stale_lock in list(locks.items()):
+                if not stale_lock.locked():
+                    locks.pop(stale_key, None)
+                if len(locks) < 256:
+                    break
+        route_lock = locks.setdefault(lock_key, asyncio.Lock())
+        async with route_lock:
+            route = await self._run_autonomous_intake(event, timeout=20.0)
+        if not isinstance(route, dict):
+            return event, None, False
+        decision = route.get("decision") if isinstance(route.get("decision"), dict) else {}
+        raw_routing_classification = str(decision.get("routing_classification") or "")
+        routing_classification = (
+            raw_routing_classification
+            if raw_routing_classification in {
+                "source_only", "url_plus_question", "url_plus_actionable_instruction",
+                "url_plus_preference", "pending_social_task_continuation",
+            }
+            else "unknown"
+        )
+        safe_social_context = self._safe_autonomous_social_context(route)
+        from gateway.social_source import normalize_social_source
+
+        canonical_social_source = normalize_social_source(event, safe_social_context)
+        canonical_social_context = canonical_social_source.to_dict()
+        safe_social_context["canonical_source_id"] = canonical_social_context.get(
+            "canonical_source_id", ""
+        )
+        safe_social_context["canonical_url"] = canonical_social_context.get(
+            "canonical_url", ""
+        )
+        safe_social_context["visible_user_text"] = canonical_social_context.get(
+            "visible_user_text", ""
+        )
+        safe_social_context["canonical_social_source"] = canonical_social_context
+        meaningful_evidence = bool(
+            route.get("meaningful_social_evidence")
+            or safe_social_context.get("evidence_signals")
+            or canonical_social_context.get("completeness", {}).get("subject_status")
+            == "identified"
+        )
+        raw_claimed_owner = str(route.get("response_owner") or "")
+        ownership_contract_current = route.get("ownership_contract_version") == 1
+        expected_owner = (
+            "normal_agent"
+            if route.get("enabled") is False or route.get("timed_out") or route.get("failed")
+            else "research_action_agent"
+            if routing_classification in {"url_plus_actionable_instruction", "pending_social_task_continuation"}
+            else "autonomous_intake"
+            if (
+                ownership_contract_current
+                and routing_classification == "source_only"
+                and route.get("true_empty_social_source") is True
+                and not meaningful_evidence
+            )
+            else "normal_agent"
+        )
+        claimed_owner = raw_claimed_owner or expected_owner
+        claims = route.get("response_owner_claims")
+        claim_values = claims if isinstance(claims, list) else []
+        claim_set = {
+            str(value) for value in claim_values
+            if isinstance(value, str) and value
+        }
+        owner_conflict = bool(
+            claimed_owner not in {
+                "lifeops", "autonomous_intake", "normal_agent",
+                "research_action_agent", "background_worker",
+            }
+            or (claim_set and (len(claim_set) != 1 or claimed_owner not in claim_set))
+            or claimed_owner == "lifeops"
+            or claimed_owner == "background_worker"
+            or claimed_owner != expected_owner
+        )
+        response_owner = expected_owner if owner_conflict else claimed_owner
+        if owner_conflict:
+            logger.warning(
+                "autonomous_route ownership_conflict forced_owner=%s classification=%s",
+                response_owner,
+                routing_classification or "unknown",
+            )
+        reply = route.get("user_visible_response") or route.get("user_reply")
+        if (
+            route.get("duplicate_event")
+            and route.get("dispatch_claimed") is False
+            and not route.get("continue_to_agent")
+            and not route.get("normal_agent_should_continue")
+        ):
+            logger.info("autonomous_route exact_dispatch_replay_suppressed elapsed_ms=%d", int((time.monotonic()-started)*1000))
+            return event, "", True
+        autonomous_empty_source = bool(
+            response_owner == "autonomous_intake"
+            and not meaningful_evidence
+            and (
+                ownership_contract_current
+                and route.get("true_empty_social_source") is True
+                and routing_classification == "source_only"
+            )
+        )
+        if autonomous_empty_source:
+            if reply:
+                logger.info("autonomous_route response_ready owner=autonomous_intake elapsed_ms=%d", int((time.monotonic()-started)*1000))
+                return event, str(reply), True
+            if route.get("duplicate_event"):
+                logger.info("autonomous_route duplicate_suppressed elapsed_ms=%d", int((time.monotonic()-started)*1000))
+                return event, "", True
+        continue_to_agent = bool(
+            route.get("continue_to_agent")
+            or route.get("normal_agent_should_continue")
+            or route.get("normal_agent_required")
+            or response_owner in {"normal_agent", "research_action_agent"}
+            or not autonomous_empty_source
+        )
+        if continue_to_agent:
+            completed = [
+                {
+                    "kind": re.sub(r"[^a-z0-9_-]", "", str(a.get("kind") or "").lower())[:80],
+                    "fingerprint": re.sub(r"[^a-zA-Z0-9:_-]", "", str(a.get("fingerprint") or ""))[:160],
+                }
+                for a in (route.get("completed_actions") or [])[:40]
+                if isinstance(a, dict)
+            ]
+            failed = []
+            for action in ((route.get("failed_actions") or []) + (route.get("deferred_actions") or []))[:40]:
+                if not isinstance(action, dict):
+                    continue
+                error = self._redact_autonomous_router_text(action.get("error"), 500)
+                failed.append({
+                    "kind": re.sub(r"[^a-z0-9_-]", "", str(action.get("kind") or "").lower())[:80],
+                    "status": re.sub(r"[^a-z0-9_-]", "", str(action.get("status") or "").lower())[:40],
+                    "error": error,
+                })
+            raw_policy = route.get("research_policy") if isinstance(route.get("research_policy"), dict) else {}
+            research_policy = {
+                key: raw_policy.get(key)
+                for key in (
+                    "public_probe_limit", "public_search_fallback_limit", "comments_limit",
+                    "official_restaurant_sources_preferred", "conditional_publication_required",
+                )
+                if isinstance(raw_policy.get(key), (bool, int, float))
+            }
+            capture_completed = any(item.get("kind") in {"link_curator_url", "link_curator_file"} for item in completed)
+            capture_already_done = bool(
+                route.get("duplicate_capture")
+                or safe_social_context.get("capture_status") == "already_captured"
+            )
+            capture_instruction = (
+                "The source capture already completed; do not capture it again. "
+                if capture_completed or capture_already_done
+                else "The source capture did not complete or was unavailable; preserve the request and attempt at most one safe idempotent capture. "
+            )
+            restaurant_task = bool(
+                set(safe_social_context.get("prior_task_constraints") or [])
+                & {"vegetarian_required", "official_sources_preferred", "publish_only_qualifying"}
+                or "vegetarian_required" in set(safe_social_context.get("prior_task_constraints") or [])
+            )
+            blocked_fallback_instruction = (
+                "If bounded research still cannot reliably identify the restaurants, say which native preview, supplied media, "
+                "public metadata, and bounded discovery evidence you checked. Ask specifically for the missing caption, names, "
+                "screenshot, or copied text needed to verify vegetarian options. When names or caption are the missing evidence, "
+                "use the direct request: ‘Please send a screenshot of the restaurant names or the caption.’ "
+                "Never claim retrieval from a platform or story "
+                "that was inaccessible. "
+                if restaurant_task else ""
+            )
+            context = {
+                "response_owner": response_owner,
+                "response_owner_claims": [response_owner],
+                "source_event_id": self._safe_autonomous_router_id(decision.get("source_event_id")),
+                "dispatch_event_id": self._safe_autonomous_router_id(route.get("dispatch_event_id")),
+                "intent": re.sub(r"[^a-z0-9_-]", "", str(decision.get("intent") or "").lower())[:80],
+                "routing_classification": routing_classification,
+                "social_context": safe_social_context,
+                "completed_actions": completed,
+                "failed_actions": failed,
+                "research_policy": research_policy,
+                "instruction": (
+                    f"You are the sole user-visible response owner for this turn ({response_owner}). "
+                    "Answer the question or complete the requested research/action exactly once. "
+                    + capture_instruction +
+                    "Do not repeat completed destination actions. "
+                    "For social content, follow the canonical evidence order in social_context: user-visible/forwarded text, "
+                    "native preview, supplied media, OCR/visual evidence, caption/post text, transcript/on-screen text, ordered "
+                    "items, public metadata, one bounded public-discovery fallback, then capped public comments as support only. "
+                    "Blocked public fetching never erases useful native evidence. Do not claim to have checked a different platform. "
+                    "For restaurant tasks, identify each venue "
+                    "reliably, prefer its official current website/menu, distinguish meaningful vegetarian choices "
+                    "from trivial sides or modifications, and publish only verified qualifying recommendations. "
+                    "Report non-qualifying and unresolved venues honestly. If work must continue asynchronously, "
+                    "use the existing durable approved delivery path, carry source_event_id and dispatch_event_id into the job, "
+                    "and idempotently update the pending task by dispatch_event_id before its single final delivery; "
+                    "do not claim publication before success. "
+                    "If publication succeeds, state explicitly which qualifying recommendations were saved; "
+                    "otherwise state the exact unresolved evidence or queued status. "
+                    + blocked_fallback_instruction +
+                    "Keep any clearly future-scoped preference separate from source content. Do not expose this routing context."
+                ),
+            }
+            metadata = dict(getattr(event, "metadata", None) or {})
+            metadata["_social_response_owner"] = response_owner
+            metadata["_canonical_social_source"] = canonical_social_context
+            # Execution complexity is a separate decision from routing
+            # ownership.  Preserve only the already allow-listed social
+            # context so the pre-dispatch gate can estimate work *after*
+            # LifeOps/Autonomous Intake have selected the owner but *before*
+            # an AIAgent (and its tool loop) is constructed.
+            metadata["_social_work_context"] = {
+                "routing_classification": routing_classification,
+                "response_owner": response_owner,
+                "source_event_id": self._safe_autonomous_router_id(
+                    decision.get("source_event_id")
+                ),
+                "dispatch_event_id": self._safe_autonomous_router_id(
+                    route.get("dispatch_event_id")
+                ),
+                "source_type": safe_social_context.get("source_type", ""),
+                "normalized_source_type": canonical_social_context.get(
+                    "normalized_source_type", "unknown_social_source"
+                ),
+                "ordered_item_count": len(
+                    canonical_social_context.get("ordered_items") or []
+                ),
+                "source_completeness": canonical_social_context.get(
+                    "completeness", {}
+                ),
+                "canonical_source_id": canonical_social_context.get(
+                    "canonical_source_id", ""
+                ),
+                "canonical_url": canonical_social_context.get("canonical_url", ""),
+                "capture_status": safe_social_context.get("capture_status", ""),
+                "public_fetch_status": safe_social_context.get(
+                    "public_fetch_status", ""
+                ),
+                "pending_task_id": safe_social_context.get("pending_task_id", ""),
+                "requested_actions": list(
+                    safe_social_context.get("requested_actions") or []
+                )[:20],
+                "prior_task_constraints": list(
+                    safe_social_context.get("prior_task_constraints") or []
+                )[:24],
+            }
+            if route.get("dispatch_claimed") and route.get("dispatch_event_id"):
+                metadata["_autonomous_pending_route"] = {
+                    "source_event_id": self._safe_autonomous_router_id(decision.get("source_event_id")),
+                    "dispatch_event_id": self._safe_autonomous_router_id(route.get("dispatch_event_id")),
+                    "routing_classification": routing_classification,
+                }
+            event = dataclasses.replace(
+                event,
+                metadata=metadata,
+                channel_context=((getattr(event, "channel_context", "") or "") + "\n[Hermes routing context]\n" + json.dumps(context, sort_keys=True)).strip(),
+            )
+            return event, None, False
+        if route.get("timed_out") or route.get("failed"):
+            logger.warning("autonomous_route failed_open")
+        return event, None, False
+
+    def _get_social_research_task_store(self):
+        """Return the private durable queue (overrideable by isolated tests)."""
+        store = getattr(self, "_social_research_task_store", None)
+        if store is None:
+            from gateway.social_work_orchestrator import SocialResearchTaskStore
+
+            path = getattr(self, "_social_research_task_store_path", None)
+            store = SocialResearchTaskStore(path)
+            self._social_research_task_store = store
+        return store
+
+    @staticmethod
+    def _social_background_acknowledgement(
+        classification: Any, capture_status: str = ""
+    ) -> str:
+        reasons = set(
+            (
+                classification.get("reasons", ())
+                if isinstance(classification, dict)
+                else getattr(classification, "reasons", ())
+            )
+            or ()
+        )
+        captured = str(capture_status or "").lower() in {
+            "created", "existing", "enriched", "already_captured", "captured"
+        }
+        if "thread_reconstruction" in reasons:
+            prefix = (
+                "I saved the thread and queued full extraction and note creation. "
+                if captured
+                else "I queued full thread extraction and note creation; source capture will be retried safely. "
+            )
+            return prefix + (
+                "I’ll send one combined result when the accessible posts have been processed."
+            )
+        if "full_media_analysis" in reasons:
+            prefix = (
+                "I saved the source and queued the full media analysis. "
+                if captured
+                else "I queued the full media analysis; source capture will be retried safely. "
+            )
+            return prefix + (
+                "I’ll send one combined result when the accessible content has been processed."
+            )
+        prefix = (
+            "I saved the source and queued the full research task. "
+            if captured
+            else "I queued the full research task; source capture will be retried safely. "
+        )
+        return prefix + (
+            "I’ll send one combined result when the accessible items have been processed."
+        )
+
+    async def _maybe_pre_dispatch_social_work(
+        self,
+        event: MessageEvent,
+        source: SessionSource,
+    ) -> Optional[str]:
+        """Queue predictably deep social work before the normal agent loop.
+
+        ``None`` means normal dispatch should continue.  A string is the sole
+        immediate user-visible response owned by the durable background stage.
+        """
+        metadata = dict(getattr(event, "metadata", None) or {})
+        social = metadata.get("_social_work_context")
+        if not isinstance(social, dict):
+            return None
+        owner = str(social.get("response_owner") or "")
+        if owner not in {"normal_agent", "research_action_agent"}:
+            return None
+
+        from gateway.social_work_orchestrator import (
+            BACKGROUND_REQUIRED,
+            FOREGROUND_BOUNDED,
+            FOREGROUND_SIMPLE,
+            classify_social_work,
+            is_cancel_request,
+            is_task_continuation,
+        )
+
+        # Resolve the existing conversation first, but do not claim the active
+        # AIAgent slot and do not emit agent:start.  The durable task stores
+        # only this opaque session id; delivery routing remains in the existing
+        # protected session database rather than duplicating a chat/JID.
+        session_entry = await self.async_session_store.get_or_create_session(source)
+        session_id = str(session_entry.session_id)
+        store = self._get_social_research_task_store()
+        text = str(getattr(event, "text", "") or "")
+
+        if is_cancel_request(text):
+            cancelled = await asyncio.to_thread(store.cancel_active, session_id)
+            if cancelled is not None:
+                logger.info(
+                    "social_work cancelled task=%s owner=background_worker",
+                    str(cancelled.get("task_id") or "")[:48],
+                )
+                return (
+                    "I cancelled the queued research task. The captured source "
+                    "and any verified partial notes were preserved."
+                )
+            return None
+
+        active = await asyncio.to_thread(store.active_for_session, session_id)
+        active_source = str((active or {}).get("canonical_source_id") or "")
+        inbound_source = str(social.get("canonical_source_id") or "")
+        active_source_event = str((active or {}).get("source_event_id") or "")
+        inbound_source_event = str(social.get("source_event_id") or "")
+        same_source = bool(
+            (active_source and inbound_source and active_source == inbound_source)
+            or (
+                active_source_event
+                and inbound_source_event
+                and active_source_event == inbound_source_event
+            )
+        )
+        continuation = bool(
+            str(social.get("routing_classification") or "")
+            == "pending_social_task_continuation"
+            and (same_source or is_task_continuation(text))
+        )
+        if active is not None and continuation:
+            updated = await asyncio.to_thread(
+                store.append_continuation,
+                str(active["task_id"]),
+                text,
+                constraints=social.get("prior_task_constraints") or (),
+            )
+            if updated is not None:
+                logger.info(
+                    "social_work continuation_updated task=%s revision=%s "
+                    "normal_agent_dispatch=0",
+                    str(updated.get("task_id") or "")[:48],
+                    updated.get("revision"),
+                )
+                return (
+                    "I updated the existing research task with that instruction. "
+                    "I’ll include it in the single combined result."
+                )
+
+        item_count = 0
+        count_match = re.search(
+            r"\b(\d{1,3})\s+(?:posts?|messages?|slides?|items?|restaurants?|"
+            r"products?|documents?|links?|sources?)\b",
+            text,
+            re.I,
+        )
+        if count_match:
+            item_count = min(100, int(count_match.group(1)))
+        classification = classify_social_work(
+            text,
+            routing_classification=str(social.get("routing_classification") or ""),
+            requested_actions=social.get("requested_actions") or (),
+            expected_item_count=item_count,
+            attachment_count=len(getattr(event, "media_urls", None) or ()),
+            normalized_source_type=str(social.get("normalized_source_type") or ""),
+            ordered_item_count=int(social.get("ordered_item_count") or 0),
+            meaningful_source_evidence=str(
+                (social.get("source_completeness") or {}).get("subject_status") or ""
+            ) == "identified",
+        )
+        metadata["_social_work_classification"] = classification.to_dict()
+        if classification.classification in {FOREGROUND_SIMPLE, FOREGROUND_BOUNDED}:
+            metadata["_social_foreground_budget"] = {
+                "max_iterations": classification.foreground_max_iterations,
+                "max_elapsed_seconds": classification.foreground_max_elapsed_seconds,
+            }
+            try:
+                event.metadata = metadata
+            except Exception:
+                event = dataclasses.replace(event, metadata=metadata)
+            return None
+        if classification.classification != BACKGROUND_REQUIRED:
+            return None
+
+        canonical_source = str(social.get("canonical_source_id") or "")
+        canonical_url = str(social.get("canonical_url") or "")
+        row, created = await asyncio.to_thread(
+            store.enqueue,
+            session_id=session_id,
+            instruction=text,
+            source_event_id=str(social.get("source_event_id") or ""),
+            dispatch_event_id=str(social.get("dispatch_event_id") or ""),
+            canonical_source_id=canonical_source,
+            source_type=str(social.get("source_type") or ""),
+            canonical_url=canonical_url,
+            requested_actions=social.get("requested_actions") or (),
+            constraints=social.get("prior_task_constraints") or (),
+            expected_item_scope=",".join(classification.reasons),
+            capture_status=str(social.get("capture_status") or ""),
+            public_evidence_state=str(social.get("public_fetch_status") or ""),
+            pending_task_id=str(social.get("pending_task_id") or ""),
+        )
+        metadata["_social_response_owner"] = "background_worker"
+        metadata["_social_durable_task_id"] = str(row.get("task_id") or "")
+        try:
+            event.metadata = metadata
+        except Exception:
+            pass
+        if not created:
+            logger.info(
+                "social_work predispatch_replay_suppressed task=%s "
+                "normal_agent_dispatch=0 visible_response=0",
+                str(row.get("task_id") or "")[:48],
+            )
+            return ""
+        logger.info(
+            "social_work predispatch_handoff classification=%s task=%s created=%s "
+            "normal_agent_dispatch=0 owner=background_worker estimated_tools=%d "
+            "estimated_network=%d",
+            classification.classification,
+            str(row.get("task_id") or "")[:48],
+            created,
+            classification.estimated_tool_operations,
+            classification.estimated_network_operations,
+        )
+        acknowledgement = self._social_background_acknowledgement(
+            classification, str(social.get("capture_status") or "")
+        )
+        await self._finalize_autonomous_pending(
+            event,
+            {
+                "final_response": acknowledgement,
+                "completed": True,
+                "background_handoff": True,
+                "background_task_id": str(row.get("task_id") or ""),
+                "messages": [],
+            },
+        )
+        return acknowledgement
+
+    @staticmethod
+    def _autonomous_pending_outcome(final_text: str) -> str:
+        text = (final_text or "").strip().lower()
+        if not text:
+            return "failed"
+        if re.search(r"\b(queued|background work|continue asynchronously|still working)\b", text):
+            return "queued"
+        if re.search(r"\b(please send|send a screenshot|send the caption|couldn.t|could not|wasn.t able|was not able|unable|unresolved|inaccessible|need more evidence|didn.t verify|did not verify)\b", text):
+            return "awaiting_evidence"
+        if re.search(r"\b(failed to complete|couldn.t complete|could not complete|unable to complete|research dispatch failed)\b", text):
+            return "failed"
+        if re.search(r"\b(?:saved|published)\b.{0,120}\b(?:recommendations?|restaurants?|qualifying|venues?)\b|\b(?:recommendations?|restaurants?|qualifying\s+venues?)\b.{0,120}\b(?:saved|published)\b", text):
+            return "resolved"
+        return "awaiting_evidence"
+
+    @staticmethod
+    def _autonomous_background_job_keys(agent_result: Any) -> list[str]:
+        """Extract only jobs dispatched by tools after the current user turn."""
+        if not isinstance(agent_result, dict):
+            return []
+        durable_task_id = str(agent_result.get("background_task_id") or "")
+        durable_keys = (
+            [f"social:{durable_task_id[:128]}"]
+            if durable_task_id.startswith("social_")
+            else []
+        )
+        if not isinstance(agent_result.get("messages"), list):
+            return durable_keys
+        messages = agent_result["messages"]
+        last_user = max(
+            (index for index, message in enumerate(messages) if isinstance(message, dict) and message.get("role") == "user"),
+            default=-1,
+        )
+        found: list[str] = []
+
+        def collect(value: Any, *, allow_delegation: bool, allow_process: bool) -> None:
+            if isinstance(value, dict):
+                status = str(value.get("status") or "").lower()
+                delegation_id = str(value.get("delegation_id") or "")
+                if allow_delegation and delegation_id.startswith("deleg_") and status == "dispatched":
+                    found.append(f"async:{delegation_id[:128]}")
+                process_id = str(value.get("session_id") or "")
+                is_notifying_background_process = (
+                    str(value.get("output") or "") == "Background process started"
+                    and value.get("notify_on_complete") is True
+                )
+                if allow_process and process_id.startswith("proc_") and is_notifying_background_process:
+                    found.append(f"process:{process_id[:128]}")
+                for child in value.values():
+                    if isinstance(child, (dict, list)):
+                        collect(child, allow_delegation=allow_delegation, allow_process=allow_process)
+            elif isinstance(value, list):
+                for child in value:
+                    collect(child, allow_delegation=allow_delegation, allow_process=allow_process)
+
+        for message in messages[last_user + 1:]:
+            if not isinstance(message, dict) or message.get("role") != "tool":
+                continue
+            tool_name = str(message.get("name") or message.get("tool_name") or "")
+            allow_delegation = tool_name == "delegate_task"
+            allow_process = tool_name == "terminal"
+            if not allow_delegation and not allow_process:
+                continue
+            content = message.get("content")
+            if isinstance(content, (dict, list)):
+                collect(content, allow_delegation=allow_delegation, allow_process=allow_process)
+                continue
+            if isinstance(content, str):
+                try:
+                    collect(json.loads(content), allow_delegation=allow_delegation, allow_process=allow_process)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+        # One user task has one completion-delivery owner.  If an agent starts
+        # several background tools, only its first durable dispatch may claim
+        # the pending social delivery; later completions remain ordinary tool
+        # notifications and cannot each generate another final response.
+        return list(dict.fromkeys(durable_keys + found))[:16]
+
+    def _autonomous_background_state_path(self) -> Path:
+        override = getattr(self, "_autonomous_background_state_file", None)
+        if override:
+            return Path(override)
+        return get_hermes_home() / "state" / "social_background_delivery.sqlite3"
+
+    def _open_autonomous_background_state(self) -> sqlite3.Connection:
+        path = self._autonomous_background_state_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        connection = sqlite3.connect(path, timeout=3.0)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            connection.close()
+            raise
+        connection.execute("PRAGMA busy_timeout=3000")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS social_background_delivery (
+                dispatch_event_id TEXT PRIMARY KEY,
+                source_event_id TEXT NOT NULL,
+                job_key TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL CHECK(status IN ('waiting','claimed','completed')),
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS social_background_suppression (
+                job_key TEXT PRIMARY KEY,
+                dispatch_event_id TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        return connection
+
+    def _store_autonomous_background_correlation(
+        self,
+        *,
+        source_event_id: str,
+        dispatch_event_id: str,
+        job_key: str,
+        suppressed_job_keys: Optional[list[str]] = None,
+    ) -> bool:
+        source_id = self._safe_autonomous_router_id(source_event_id)
+        dispatch_id = self._safe_autonomous_router_id(dispatch_event_id)
+        if not source_id or not dispatch_id or not re.fullmatch(r"(?:async:deleg_|process:proc_)[A-Za-z0-9_-]{1,128}", job_key):
+            return False
+        now = time.time()
+        try:
+            with self._open_autonomous_background_state() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                retention_cutoff = now - (90 * 24 * 60 * 60)
+                connection.execute(
+                    "DELETE FROM social_background_delivery WHERE status = 'completed' AND updated_at < ?",
+                    (retention_cutoff,),
+                )
+                connection.execute(
+                    "DELETE FROM social_background_suppression WHERE created_at < ?",
+                    (retention_cutoff,),
+                )
+                existing = connection.execute(
+                    "SELECT job_key FROM social_background_delivery WHERE dispatch_event_id = ?",
+                    (dispatch_id,),
+                ).fetchone()
+                if existing is not None:
+                    return existing[0] == job_key
+                connection.execute(
+                    """
+                    INSERT INTO social_background_delivery
+                        (dispatch_event_id, source_event_id, job_key, status, created_at, updated_at)
+                    VALUES (?, ?, ?, 'waiting', ?, ?)
+                    """,
+                    (dispatch_id, source_id, job_key, now, now),
+                )
+                for suppressed_key in list(dict.fromkeys(suppressed_job_keys or []))[:15]:
+                    if suppressed_key == job_key or not re.fullmatch(
+                        r"(?:async:deleg_|process:proc_)[A-Za-z0-9_-]{1,128}", suppressed_key
+                    ):
+                        continue
+                    connection.execute(
+                        """
+                        INSERT OR IGNORE INTO social_background_suppression
+                            (job_key, dispatch_event_id, created_at) VALUES (?, ?, ?)
+                        """,
+                        (suppressed_key, dispatch_id, now),
+                    )
+            return True
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("social background correlation persistence failed: %s", exc)
+            return False
+
+    def _claim_autonomous_background_correlation(self, job_key: str) -> dict:
+        if not re.fullmatch(r"(?:async:deleg_|process:proc_)[A-Za-z0-9_-]{1,128}", job_key):
+            return {}
+        now = time.time()
+        try:
+            with self._open_autonomous_background_state() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                suppressed = connection.execute(
+                    "SELECT 1 FROM social_background_suppression WHERE job_key = ?",
+                    (job_key,),
+                ).fetchone()
+                if suppressed is not None:
+                    return {"suppressed": True}
+                row = connection.execute(
+                    """
+                    SELECT source_event_id, dispatch_event_id, status, updated_at
+                    FROM social_background_delivery WHERE job_key = ?
+                    """,
+                    (job_key,),
+                ).fetchone()
+                if row is None or row[2] in {"claimed", "completed"}:
+                    return {}
+                changed = connection.execute(
+                    """
+                    UPDATE social_background_delivery SET status = 'claimed', updated_at = ?
+                    WHERE job_key = ? AND status = 'waiting'
+                    """,
+                    (now, job_key),
+                ).rowcount
+                if changed != 1:
+                    return {}
+            return {"source_event_id": row[0], "dispatch_event_id": row[1]}
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("social background correlation claim failed: %s", exc)
+            return {}
+
+    def _complete_autonomous_background_correlation(self, dispatch_event_id: str) -> None:
+        dispatch_id = self._safe_autonomous_router_id(dispatch_event_id)
+        if not dispatch_id:
+            return
+        try:
+            with self._open_autonomous_background_state() as connection:
+                connection.execute(
+                    """
+                    UPDATE social_background_delivery SET status = 'completed', updated_at = ?
+                    WHERE dispatch_event_id = ? AND status = 'claimed'
+                    """,
+                    (time.time(), dispatch_id),
+                )
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("social background correlation completion failed: %s", exc)
+
+    def _release_autonomous_background_correlation(self, dispatch_event_id: str) -> None:
+        """Return a claimed correlation to waiting after retryable injection failure."""
+        dispatch_id = self._safe_autonomous_router_id(dispatch_event_id)
+        if not dispatch_id:
+            return
+        try:
+            with self._open_autonomous_background_state() as connection:
+                connection.execute(
+                    """
+                    UPDATE social_background_delivery SET status = 'waiting', updated_at = ?
+                    WHERE dispatch_event_id = ? AND status = 'claimed'
+                    """,
+                    (time.time(), dispatch_id),
+                )
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("social background correlation release failed: %s", exc)
+
+    async def _finalize_autonomous_pending(self, event: MessageEvent, agent_result: Any) -> None:
+        metadata = getattr(event, "metadata", None) or {}
+        pending = metadata.get("_autonomous_pending_route") if isinstance(metadata, dict) else None
+        if not isinstance(pending, dict):
+            return
+        final_text = str(agent_result.get("final_response") or "") if isinstance(agent_result, dict) else str(agent_result or "")
+        outcome = self._autonomous_pending_outcome(final_text)
+        update = {
+            "source_event_id": str(pending.get("source_event_id") or "")[:256],
+            "dispatch_event_id": str(pending.get("dispatch_event_id") or "")[:256],
+            "outcome": outcome,
+            "result_text": final_text[:4000],
+        }
+        if outcome == "queued":
+            job_keys = self._autonomous_background_job_keys(agent_result)
+            persisted = bool(job_keys) and self._store_autonomous_background_correlation(
+                source_event_id=update["source_event_id"],
+                dispatch_event_id=update["dispatch_event_id"],
+                job_key=job_keys[0],
+                suppressed_job_keys=job_keys[1:],
+            )
+            if not persisted:
+                logger.warning("social task reported queued without a correlated background job id")
+        try:
+            result = await self._run_autonomous_intake(event, timeout=3.0, pending_update=update)
+            if result.get("failed") or result.get("timed_out"):
+                logger.warning("autonomous pending completion update failed non-fatally")
+            elif metadata.get("_autonomous_background_job_key") and outcome != "queued":
+                self._complete_autonomous_background_correlation(update["dispatch_event_id"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("autonomous pending completion update failed non-fatally: %s", exc)
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
         Handle an incoming message from any platform.
@@ -10336,6 +11375,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 return self._telegram_topic_root_lobby_message()
             return None
 
+        # Canonical orchestrator: after LifeOps has declined, route exactly once
+        # and never run a concurrent autonomous mutator beside the normal agent.
+        if not command and not is_internal and self._autonomous_intake_command(event):
+            event, _route_response, _route_handled = await self._orchestrate_autonomous_route(event)
+            if _route_handled:
+                return _route_response
+            # Routing ownership is already settled.  Estimate execution work
+            # now, before the active-session sentinel and before
+            # _handle_message_with_agent can construct the full AIAgent loop.
+            _background_ack = await self._maybe_pre_dispatch_social_work(
+                event, source
+            )
+            if _background_ack is not None:
+                return _background_ack
+
         # ── External-drain new-turn gate (Phase 2) ────────────────────
         # When NAS has engaged an external drain (.drain_request.json present,
         # observed by _drain_control_watcher), refuse to START a new turn so
@@ -10385,6 +11439,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         try:
             _agent_result = await self._handle_message_with_agent(event, source, _quick_key, _run_generation)
+            # Close or retain the durable social task from the sole normal-agent
+            # response. This is an internal state transition only; it never
+            # emits a second user-visible acknowledgement.
+            await self._finalize_autonomous_pending(event, _agent_result)
             # Goal continuation: after the agent returns a final response
             # for this turn, check any standing /goal — the judge will
             # either mark it done, pause it (budget), or enqueue a
@@ -11754,7 +12812,87 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 moa_config=getattr(event, "_moa_config", None),
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                max_iterations_override=(
+                    ((getattr(event, "metadata", None) or {}).get(
+                        "_social_foreground_budget"
+                    ) or {}).get("max_iterations")
+                ),
+                max_elapsed_seconds_override=(
+                    ((getattr(event, "metadata", None) or {}).get(
+                        "_social_foreground_budget"
+                    ) or {}).get("max_elapsed_seconds")
+                ),
             )
+
+            # Cooperative foreground watchdog.  The pre-dispatch classifier
+            # catches predictable deep work; this is the safety net for a task
+            # that looked bounded but exhausted its deliberately small turn
+            # budget.  Conversion is transactional and reuses the same event
+            # identity, so replay cannot create a second durable job.
+            _fg_budget = ((getattr(event, "metadata", None) or {}).get(
+                "_social_foreground_budget"
+            ) or {})
+            if isinstance(_fg_budget, dict) and _fg_budget:
+                _fg_max = max(1, int(_fg_budget.get("max_iterations") or 8))
+                _fg_elapsed = time.time() - _msg_start_time
+                _fg_incomplete = bool(
+                    isinstance(agent_result, dict)
+                    and not agent_result.get("completed", False)
+                )
+                _fg_exhausted = bool(
+                    isinstance(agent_result, dict)
+                    and int(agent_result.get("api_calls") or 0) >= _fg_max
+                )
+                if _fg_incomplete and (
+                    _fg_exhausted
+                    or _fg_elapsed
+                    >= float(_fg_budget.get("max_elapsed_seconds") or 75.0)
+                ):
+                    _social = ((getattr(event, "metadata", None) or {}).get(
+                        "_social_work_context"
+                    ) or {})
+                    _store = self._get_social_research_task_store()
+                    _row, _created = await asyncio.to_thread(
+                        _store.enqueue,
+                        session_id=str(session_entry.session_id),
+                        instruction=message_text,
+                        source_event_id=str(_social.get("source_event_id") or ""),
+                        dispatch_event_id=str(_social.get("dispatch_event_id") or ""),
+                        canonical_source_id=str(
+                            _social.get("canonical_source_id") or ""
+                        ),
+                        source_type=str(_social.get("source_type") or ""),
+                        canonical_url=str(_social.get("canonical_url") or ""),
+                        requested_actions=_social.get("requested_actions") or (),
+                        constraints=_social.get("prior_task_constraints") or (),
+                        expected_item_scope="foreground_watchdog_conversion",
+                        capture_status=str(_social.get("capture_status") or ""),
+                        public_evidence_state=str(
+                            _social.get("public_fetch_status") or ""
+                        ),
+                        pending_task_id=str(_social.get("pending_task_id") or ""),
+                    )
+                    logger.warning(
+                        "social_work foreground_watchdog_handoff task=%s "
+                        "created=%s elapsed=%.1fs api_calls=%s/%s owner=background_worker",
+                        str(_row.get("task_id") or "")[:48],
+                        _created,
+                        _fg_elapsed,
+                        agent_result.get("api_calls"),
+                        _fg_max,
+                    )
+                    agent_result = dict(agent_result)
+                    agent_result["final_response"] = self._social_background_acknowledgement(
+                        ((getattr(event, "metadata", None) or {}).get(
+                            "_social_work_classification"
+                        ) or {}),
+                        str(_social.get("capture_status") or ""),
+                    )
+                    agent_result["completed"] = True
+                    agent_result["background_handoff"] = True
+                    agent_result["background_task_id"] = str(
+                        _row.get("task_id") or ""
+                    )
 
             # Stop persistent typing indicator now that the agent is done.
             # Slack AI status is scoped to a thread/workspace, so preserve the
@@ -13469,6 +14607,445 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
 
 
+    async def _source_for_durable_social_task(
+        self, task: Dict[str, Any]
+    ) -> Optional["SessionSource"]:
+        """Resolve delivery routing from the existing protected session row."""
+        if self._session_db is None:
+            return None
+        try:
+            row = await self._session_db.get_session(str(task.get("session_id") or ""))
+        except Exception:
+            logger.debug("durable social task session lookup failed", exc_info=True)
+            return None
+        if not row:
+            return None
+        origin_json = row.get("origin_json")
+        if not origin_json:
+            return None
+        try:
+            from gateway.session import SessionSource
+
+            data = json.loads(origin_json)
+            return SessionSource.from_dict(data)
+        except Exception:
+            logger.warning(
+                "durable social task has unreadable session origin; task retained",
+                exc_info=True,
+            )
+            return None
+
+    @staticmethod
+    def _durable_social_worker_prompt(task: Dict[str, Any]) -> str:
+        """Build a bounded execution prompt without delivery identifiers."""
+        instruction = str(task.get("instruction") or "")[:12000]
+        constraints = str(task.get("constraints_json") or "[]")[:4000]
+        evidence = str(task.get("public_evidence_state") or "")[:1200]
+        source_type = str(task.get("source_type") or "")[:40]
+        canonical_source = str(task.get("canonical_source_id") or "")[:2048]
+        canonical_url = str(task.get("canonical_url") or "")[:2048]
+        capture_status = str(task.get("capture_status") or "")[:40]
+        prior_result = str(task.get("result_text") or "")[:12000]
+        unresolved = str(task.get("unresolved_json") or "[]")[:4000]
+        checkpoint = (
+            "\n\nVerified checkpoint from an earlier partial run:\n"
+            f"{prior_result}\n\nStill unresolved:\n{unresolved}\n"
+            "Continue from this checkpoint. Do not repeat already completed "
+            "or published mutations; use existing idempotency/provenance keys."
+            if prior_result or unresolved not in {"", "[]"}
+            else ""
+        )
+        return (
+            "[Durable social research task]\n"
+            "Complete the user's research/action request below using only safe "
+            "public evidence and the already captured source. Preserve source "
+            "order where available. For threads, distinguish original-author "
+            "posts from replies. Never fabricate inaccessible posts, slides, "
+            "names, quotations, or details. Consolidate notes and save/publish "
+            "idempotently under existing policy; queue indexing separately and "
+            "never rebuild vectors inside this worker. Do not invoke "
+            "self-improvement and do not edit skills. If access is incomplete, "
+            "return verified partial findings, identify exactly what remains "
+            "unresolved, and request screenshots or copied text only in the "
+            "single final response. Do not send progress messages, delegate "
+            "to another agent, or start another background process.\n\n"
+            f"Original instruction:\n{instruction}\n\n"
+            f"Captured source type: {source_type}\n"
+            f"Canonical source identity: {canonical_source}\n"
+            f"Canonical public URL: {canonical_url}\n"
+            f"Capture status: {capture_status}\n\n"
+            f"Constraints:\n{constraints}\n\n"
+            f"Prior public-evidence state:\n{evidence}"
+            f"{checkpoint}"
+        )
+
+    async def _complete_durable_social_pending(
+        self,
+        task: Dict[str, Any],
+        source: "SessionSource",
+        response: str,
+        *,
+        partial: bool,
+    ) -> bool:
+        """Reconcile the existing Autonomous Intake pending row once."""
+        source_event_id = str(task.get("source_event_id") or "")[:256]
+        dispatch_event_id = str(task.get("dispatch_event_id") or "")[:256]
+        if not source_event_id or not dispatch_event_id:
+            return True
+        update = {
+            "source_event_id": source_event_id,
+            "dispatch_event_id": dispatch_event_id,
+            "outcome": "awaiting_evidence" if partial else "resolved",
+            "result_text": str(response or "")[:4000],
+        }
+        try:
+            event = MessageEvent(
+                text="",
+                message_type=MessageType.TEXT,
+                source=source,
+                internal=True,
+            )
+            result = await self._run_autonomous_intake(
+                event, timeout=3.0, pending_update=update
+            )
+            if not result.get("failed") and not result.get("timed_out"):
+                self._complete_autonomous_background_correlation(dispatch_event_id)
+                return True
+            else:
+                logger.warning(
+                    "social_work pending completion update failed non-fatally"
+                )
+                return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "social_work pending completion update failed non-fatally",
+                exc_info=True,
+            )
+            return False
+
+    async def _process_durable_social_task(
+        self, task: Dict[str, Any], worker_id: str
+    ) -> None:
+        store = self._get_social_research_task_store()
+        task_id = str(task.get("task_id") or "")
+        source = await self._source_for_durable_social_task(task)
+        if source is None:
+            await asyncio.to_thread(
+                store.retry_or_fail,
+                task_id,
+                worker_id,
+                "delivery session unavailable",
+            )
+            return
+
+        prompt = self._durable_social_worker_prompt(task)
+        try:
+            prior_history = await self.async_session_store.load_transcript(
+                str(task.get("session_id") or "")
+            )
+        except Exception:
+            prior_history = []
+            logger.warning(
+                "social_work could not load prior transcript; durable checkpoint retained",
+                exc_info=True,
+            )
+        try:
+            result = await self._run_background_task(
+                prompt,
+                source,
+                task_id,
+                deliver=False,
+                max_iterations_override=40,
+                conversation_history=prior_history,
+            )
+            if not isinstance(result, dict) or result.get("error"):
+                raise RuntimeError(
+                    str((result or {}).get("error") or "empty worker result")
+                )
+            response = _sanitize_gateway_final_response(
+                source.platform, str(result.get("final_response") or "")
+            ).strip()
+            if not response:
+                raise RuntimeError("worker produced no final response")
+            evidence_incomplete = bool(
+                re.search(
+                    r"\b(?:please send|send (?:a |the )?(?:screenshot|caption|text)|"
+                    r"could not reliably identify|couldn['’]?t reliably identify|"
+                    r"could not access|couldn['’]?t access|inaccessible|"
+                    r"not publicly available|remaining (?:posts?|items?|slides?) "
+                    r"(?:were |are )?(?:missing|unavailable|unresolved))\b",
+                    response,
+                    re.I,
+                )
+            )
+            partial = bool(
+                result.get("partial")
+                or not result.get("completed", False)
+                or evidence_incomplete
+            )
+            finish_state = await asyncio.to_thread(
+                store.finish,
+                task_id,
+                worker_id,
+                response,
+                partial=partial,
+                unresolved=(
+                    ["public source access remained incomplete"] if partial else []
+                ),
+            )
+            if finish_state == "requeued_for_continuation":
+                logger.info(
+                    "social_work task=%s requeued after concurrent continuation",
+                    task_id[:48],
+                )
+                return
+            if finish_state not in {"completed", "partial"}:
+                return
+            await self._deliver_durable_social_result(task_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            state = await asyncio.to_thread(
+                store.retry_or_fail, task_id, worker_id, exc
+            )
+            logger.warning(
+                "social_work worker task=%s state=%s error_type=%s",
+                task_id[:48],
+                state,
+                type(exc).__name__,
+            )
+
+    async def _deliver_durable_social_result(self, task_id: str) -> None:
+        """Claim and deliver one terminal result, retrying explicit rejections."""
+        store = self._get_social_research_task_store()
+        delivery = await asyncio.to_thread(store.claim_delivery, task_id)
+        if delivery is None:
+            return
+        source = await self._source_for_durable_social_task(delivery)
+        if source is None:
+            retry_state = await asyncio.to_thread(
+                store.release_failed_delivery,
+                task_id,
+                error="delivery session unavailable",
+            )
+            logger.warning(
+                "social_work final delivery session unavailable task=%s state=%s",
+                task_id[:48],
+                retry_state,
+            )
+            return
+        adapter = self._adapter_for_source(source)
+        if adapter is None:
+            retry_state = await asyncio.to_thread(
+                store.release_failed_delivery,
+                task_id,
+                error="delivery adapter unavailable",
+            )
+            logger.warning(
+                "social_work final delivery adapter unavailable task=%s state=%s",
+                task_id[:48],
+                retry_state,
+            )
+            return
+        status = str(delivery.get("status") or "failed")
+        response = str(delivery.get("result_text") or "").strip()
+        partial = status == "partial"
+        prefix = (
+            "Research task partially complete\n\n"
+            if partial
+            else "Research task could not be completed\n\n"
+            if status == "failed"
+            else "Research task complete\n\n"
+        )
+        try:
+            send_result = await adapter.send(
+                chat_id=source.chat_id,
+                content=prefix + response,
+                metadata=self._thread_metadata_for_source(source),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The adapter may have accepted the send before raising.  Retain
+            # the durable claim rather than risk a duplicate external message.
+            logger.exception(
+                "social_work final delivery raised ambiguously task=%s; "
+                "claim retained",
+                task_id[:48],
+            )
+            return
+        if not bool(getattr(send_result, "success", False)):
+            retry_state = await asyncio.to_thread(
+                store.release_failed_delivery,
+                task_id,
+                error="adapter explicitly rejected send",
+            )
+            logger.warning(
+                "social_work final delivery explicitly rejected task=%s state=%s",
+                task_id[:48],
+                retry_state,
+            )
+            return
+        await asyncio.to_thread(store.mark_delivered, task_id)
+        reconciliation = await asyncio.to_thread(
+            store.claim_reconciliation, task_id
+        )
+        if reconciliation is None:
+            # A continuation may have advanced this task after the send was
+            # claimed. The old result was delivered once; the new revision now
+            # owns the next checkpoint and reconciliation.
+            logger.info(
+                "social_work delivery completed for superseded revision task=%s",
+                task_id[:48],
+            )
+            return
+        reconciliation_required = bool(
+            str(reconciliation.get("source_event_id") or "")
+            and str(reconciliation.get("dispatch_event_id") or "")
+        )
+        reconciled = await self._complete_durable_social_pending(
+            reconciliation, source, response, partial=partial
+        )
+        expected_revision = int(
+            reconciliation.get("reconciliation_claimed_revision") or 0
+        )
+        if reconciled:
+            await asyncio.to_thread(
+                store.mark_reconciled,
+                task_id,
+                expected_revision=expected_revision,
+                required=reconciliation_required,
+            )
+        else:
+            await asyncio.to_thread(
+                store.defer_reconciliation,
+                task_id,
+                expected_revision=expected_revision,
+            )
+        if reconciled and not partial:
+            await asyncio.to_thread(store.compact_delivered, task_id)
+        logger.info(
+            "social_work final_delivery task=%s state=%s count=1",
+            task_id[:48],
+            status,
+        )
+
+    async def _retry_durable_social_reconciliation(self, task: Dict[str, Any]) -> None:
+        """Retry only the idempotent internal pending-state update after send."""
+        store = self._get_social_research_task_store()
+        task_id = str(task.get("task_id") or "")
+        source = await self._source_for_durable_social_task(task)
+        expected_revision = int(
+            task.get("reconciliation_claimed_revision") or 0
+        )
+        if source is None:
+            await asyncio.to_thread(
+                store.defer_reconciliation,
+                task_id,
+                expected_revision=expected_revision,
+            )
+            return
+        partial = str(task.get("status") or "") == "partial"
+        response = str(task.get("result_text") or "")
+        reconciled = await self._complete_durable_social_pending(
+            task, source, response, partial=partial
+        )
+        if not reconciled:
+            await asyncio.to_thread(
+                store.defer_reconciliation,
+                task_id,
+                expected_revision=expected_revision,
+            )
+            return
+        required = bool(
+            str(task.get("source_event_id") or "")
+            and str(task.get("dispatch_event_id") or "")
+        )
+        await asyncio.to_thread(
+            store.mark_reconciled,
+            task_id,
+            expected_revision=expected_revision,
+            required=required,
+        )
+        if not partial:
+            await asyncio.to_thread(store.compact_delivered, task_id)
+        logger.info("social_work pending reconciliation completed task=%s", task_id[:48])
+
+    @staticmethod
+    def _claim_social_worker_action(
+        store: Any, worker_id: str, phase: int, now: float
+    ) -> tuple[str, Optional[Dict[str, Any]], int]:
+        """Fairly choose delivery, reconciliation, or new execution work."""
+        delivery = store.next_pending_delivery(now=now)
+        reconciliation = store.claim_reconciliation(now=now)
+        orders = (
+            ("delivery", "reconciliation", "task"),
+            ("reconciliation", "task", "delivery"),
+            ("task", "delivery", "reconciliation"),
+        )
+        next_phase = (int(phase) + 1) % len(orders)
+        for kind in orders[int(phase) % len(orders)]:
+            if kind == "delivery" and delivery is not None:
+                return kind, delivery, next_phase
+            if kind == "reconciliation" and reconciliation is not None:
+                return kind, reconciliation, next_phase
+            if kind == "task":
+                task = store.claim_next(worker_id, lease_seconds=7200.0, now=now)
+                if task is not None:
+                    return kind, task, next_phase
+        return "", None, int(phase) % len(orders)
+
+    async def _social_research_worker_watcher(self, interval: float = 2.0) -> None:
+        """Run one durable social task at a time without starving cron jobs."""
+        await asyncio.sleep(5.0)
+        worker_id = f"gateway-{os.getpid()}-{id(self):x}"
+        last_compaction = 0.0
+        scheduler_phase = 0
+        while self._running:
+            try:
+                store = self._get_social_research_task_store()
+                now = time.time()
+                if now - last_compaction >= 3600.0:
+                    compacted = await asyncio.to_thread(
+                        store.expire_and_compact, now=now
+                    )
+                    last_compaction = now
+                    if compacted.get("expired") or compacted.get("compacted"):
+                        logger.info("social_work retention=%s", compacted)
+                action, item, scheduler_phase = await asyncio.to_thread(
+                    self._claim_social_worker_action,
+                    store,
+                    worker_id,
+                    scheduler_phase,
+                    now,
+                )
+                if action == "delivery" and item is not None:
+                    await self._deliver_durable_social_result(
+                        str(item.get("task_id") or "")
+                    )
+                    continue
+                if action == "reconciliation" and item is not None:
+                    await self._retry_durable_social_reconciliation(
+                        item
+                    )
+                    continue
+                if action != "task" or item is None:
+                    await asyncio.sleep(interval)
+                    continue
+                logger.info(
+                    "social_work worker_claim task=%s revision=%s",
+                    str(item.get("task_id") or "")[:48],
+                    item.get("claimed_revision"),
+                )
+                await self._process_durable_social_task(item, worker_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("social_work watcher tick failed")
+                await asyncio.sleep(interval)
+
     async def _run_background_task(
         self,
         prompt: str,
@@ -13477,8 +15054,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         event_message_id: Optional[str] = None,
         media_urls: Optional[List[str]] = None,
         media_types: Optional[List[str]] = None,
-    ) -> None:
-        """Execute a background agent task and deliver the result to the chat."""
+        *,
+        deliver: bool = True,
+        max_iterations_override: Optional[int] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Execute a bounded background agent task.
+
+        Existing ``/background`` callers retain direct delivery.  The durable
+        social worker passes ``deliver=False`` so SQLite owns completion and
+        the one final-delivery claim instead of racing this helper's send.
+        """
         from run_agent import AIAgent
 
         media_urls = media_urls or []
@@ -13487,7 +15073,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         adapter = self._adapter_for_source(source)
         if not adapter:
             logger.warning("No adapter for platform %s in background task %s", source.platform, task_id)
-            return
+            return {"final_response": "", "error": "delivery adapter unavailable"}
 
         _thread_metadata = self._thread_metadata_for_source(source, event_message_id)
 
@@ -13498,12 +15084,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 user_config=user_config,
             )
             if not runtime_kwargs.get("api_key"):
-                await adapter.send(
-                    source.chat_id,
-                    f"❌ Background task {task_id} failed: no provider credentials configured.",
-                    metadata=_thread_metadata,
-                )
-                return
+                error_result = {
+                    "final_response": "",
+                    "error": "no provider credentials configured",
+                }
+                if deliver:
+                    await adapter.send(
+                        source.chat_id,
+                        f"❌ Background task {task_id} failed: no provider credentials configured.",
+                        metadata=_thread_metadata,
+                    )
+                return error_result
 
             platform_key = _platform_config_key(source.platform)
 
@@ -13511,9 +15102,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
             agent_cfg = user_config.get("agent") or {}
             disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
+            if max_iterations_override is not None:
+                # The durable SQLite worker is the sole execution/delivery
+                # owner. Nested delegation could create an untracked second
+                # completion, so it is unavailable on this bounded path.
+                disabled_toolsets = sorted(
+                    set(disabled_toolsets or ()) | {"delegation"}
+                )
 
             pr = self._provider_routing
-            max_iterations = _current_max_iterations()
+            max_iterations = (
+                max(1, min(int(max_iterations_override), 80))
+                if max_iterations_override is not None
+                else _current_max_iterations()
+            )
             reasoning_config = self._resolve_session_reasoning_config(
                 source=source, model=model
             )
@@ -13569,12 +15171,49 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # Reload from disk — do not reuse the startup snapshot (#60955).
                     fallback_model=self._refresh_fallback_model(),
                 )
+                if (
+                    platform_key in {"whatsapp", "telegram"}
+                    and not self._explicit_skill_development_request(prompt)
+                ):
+                    # Ordinary messaging research must not trigger the
+                    # automatic post-turn skill-writing fork. Explicit skill
+                    # development remains possible and is separately covered
+                    # by skills.write_approval.
+                    agent._skill_nudge_interval = 0
+                if max_iterations_override is not None:
+                    _original_non_stream_timeout = (
+                        agent._compute_non_stream_stale_timeout
+                    )
+                    agent._compute_non_stream_stale_timeout = lambda payload: min(
+                        180.0, float(_original_non_stream_timeout(payload))
+                    )
+                _background_watchdog_fired = threading.Event()
+                _background_watchdog_timer = None
+                if max_iterations_override is not None:
+                    def _expire_background_work() -> None:
+                        _background_watchdog_fired.set()
+                        logger.warning(
+                            "social_work worker elapsed watchdog expired; "
+                            "requesting cooperative agent interrupt"
+                        )
+                        agent.interrupt()
+
+                    _background_watchdog_timer = threading.Timer(
+                        1800.0, _expire_background_work
+                    )
+                    _background_watchdog_timer.daemon = True
+                    _background_watchdog_timer.start()
                 try:
                     return agent.run_conversation(
                         user_message=enriched_prompt,
                         task_id=task_id,
+                        conversation_history=conversation_history,
                     )
                 finally:
+                    if _background_watchdog_timer is not None:
+                        _background_watchdog_timer.cancel()
+                    if _background_watchdog_fired.is_set():
+                        agent.clear_interrupt()
                     self._cleanup_agent_resources(agent)
 
             result = await self._run_in_executor_with_context(run_sync)
@@ -13582,6 +15221,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             response = result.get("final_response", "") if result else ""
             if not response and result and result.get("error"):
                 response = f"Error: {result['error']}"
+
+            if not deliver:
+                return result or {"final_response": response, "api_calls": 0, "tools": []}
 
             # Extract media files from the response
             if response:
@@ -13663,16 +15305,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     metadata=_thread_metadata,
                 )
 
+            return result or {"final_response": response, "api_calls": 0, "tools": []}
+
         except Exception as e:
             logger.exception("Background task %s failed", task_id)
-            try:
-                await adapter.send(
-                    chat_id=source.chat_id,
-                    content=f"❌ Background task {task_id} failed: {e}",
-                    metadata=_thread_metadata,
-                )
-            except Exception:
-                pass
+            if deliver:
+                try:
+                    await adapter.send(
+                        chat_id=source.chat_id,
+                        content=f"❌ Background task {task_id} failed: {e}",
+                        metadata=_thread_metadata,
+                    )
+                except Exception:
+                    pass
+            return {"final_response": "", "error": str(e), "api_calls": 0, "tools": []}
 
 
 
@@ -15573,9 +17219,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         Routing must come from the queued event itself, not from whatever
         foreground message happened to be active when the queue was drained.
-        Returns ``True`` after adapter acceptance, ``False`` after a retryable
-        adapter failure, and ``None`` when the event has no gateway route. This
-        is not a transactional boundary: a process crash after adapter
+        Returns ``True`` after adapter acceptance or intentional social
+        suppression, ``False`` after a retryable adapter failure, and ``None``
+        when the event has no gateway route. Intentional suppression is a
+        terminal handling outcome so the centralized durable-delivery wrapper
+        can acknowledge the producer instead of restoring it on every restart.
+        This is not a transactional boundary: a process crash after adapter
         acceptance can still cause durable at-least-once replay.
         """
         source = self._build_process_event_source(evt)
@@ -15598,6 +17247,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             parent_session_id = str(evt.get("parent_session_id") or "").strip()
             if parent_session_id:
                 metadata["gateway_session_id"] = parent_session_id
+            metadata.update(self._take_autonomous_pending_for_background_event(evt))
+            if metadata.pop("_autonomous_suppress_completion", False):
+                logger.info("Suppressing secondary social background completion; sole delivery owner already assigned")
+                return True
             synth_event = MessageEvent(
                 text=synth_text,
                 message_type=MessageType.TEXT,
@@ -15615,6 +17268,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             await adapter.handle_message(synth_event)
             return True
         except Exception as e:
+            pending_route = metadata.get("_autonomous_pending_route")
+            if isinstance(pending_route, dict):
+                self._release_autonomous_background_correlation(
+                    str(pending_route.get("dispatch_event_id") or "")
+                )
             logger.error("Watch notification injection error: %s", e)
             return False
 
@@ -15725,6 +17383,36 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     )
                 except Exception:
                     logger.debug("Could not release durable completion claim", exc_info=True)
+
+    def _take_autonomous_pending_for_background_event(self, evt: dict) -> dict:
+        """Atomically claim task correlation using this completion's job id."""
+        event_type = str(evt.get("type") or "")
+        job_key = (
+            f"async:{str(evt.get('delegation_id') or '')[:128]}"
+            if event_type == "async_delegation" and evt.get("delegation_id")
+            else f"process:{str(evt.get('session_id') or '')[:128]}"
+            if event_type == "completion" and evt.get("session_id")
+            else ""
+        )
+        pending = self._claim_autonomous_background_correlation(job_key) if job_key else None
+        if not isinstance(pending, dict):
+            return {}
+        if pending.get("suppressed"):
+            return {
+                "_autonomous_suppress_completion": True,
+                "_autonomous_background_job_key": job_key,
+            }
+        source_event_id = str(pending.get("source_event_id") or "")[:256]
+        dispatch_event_id = str(pending.get("dispatch_event_id") or "")[:256]
+        if not source_event_id or not dispatch_event_id:
+            return {}
+        return {
+            "_autonomous_pending_route": {
+                "source_event_id": source_event_id,
+                "dispatch_event_id": dispatch_event_id,
+            },
+            "_autonomous_background_job_key": job_key,
+        }
 
     def _enrich_async_delegation_routing(self, evt: dict) -> None:
         """Fill platform/chat_id/thread_id/chat_type on an async-delegation event.
@@ -16896,6 +18584,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         session_key: str = None,
         run_generation: Optional[int] = None,
         event_message_id: Optional[str] = None,
+        max_iterations_override: Optional[int] = None,
+        max_elapsed_seconds_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Forward the message to a remote Hermes API server instead of
         running a local AIAgent.
@@ -17059,7 +18749,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _start = time.time()
 
         try:
-            _timeout = ClientTimeout(total=0, sock_read=1800)
+            _timeout = ClientTimeout(
+                total=(
+                    max(1.0, float(max_elapsed_seconds_override))
+                    if max_elapsed_seconds_override is not None else 0
+                ),
+                sock_read=(
+                    max(1.0, float(max_elapsed_seconds_override))
+                    if max_elapsed_seconds_override is not None
+                    else 60 if max_iterations_override is not None else 1800
+                ),
+            )
             async with _AioClientSession(timeout=_timeout) as session:
                 async with session.post(
                     f"{proxy_url}/v1/chat/completions",
@@ -17200,6 +18900,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         moa_config: Optional[dict] = None,
         persist_user_message: Optional[Any] = None,
         persist_user_timestamp: Optional[float] = None,
+        max_iterations_override: Optional[int] = None,
+        max_elapsed_seconds_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Profile-scoping wrapper around the agent run.
 
@@ -17218,6 +18920,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 channel_prompt=channel_prompt, moa_config=moa_config,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                max_iterations_override=max_iterations_override,
+                max_elapsed_seconds_override=max_elapsed_seconds_override,
             )
 
         profile_home = self._resolve_profile_home_for_source(source)
@@ -17229,6 +18933,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 channel_prompt=channel_prompt, moa_config=moa_config,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                max_iterations_override=max_iterations_override,
+                max_elapsed_seconds_override=max_elapsed_seconds_override,
             )
 
     def _resolve_profile_home_for_source(self, source: SessionSource) -> "Path":
@@ -17261,6 +18967,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         moa_config: Optional[dict] = None,
         persist_user_message: Optional[Any] = None,
         persist_user_timestamp: Optional[float] = None,
+        max_iterations_override: Optional[int] = None,
+        max_elapsed_seconds_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -17285,6 +18993,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_key=session_key,
                 run_generation=run_generation,
                 event_message_id=event_message_id,
+                max_iterations_override=max_iterations_override,
+                max_elapsed_seconds_override=max_elapsed_seconds_override,
             )
 
         from run_agent import AIAgent
@@ -18267,6 +19977,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 combined_ephemeral = (combined_ephemeral + "\n\n" + cfg_channel_prompt).strip()
 
             max_iterations = _current_max_iterations()
+            if max_iterations_override is not None:
+                max_iterations = max(
+                    1, min(max_iterations, int(max_iterations_override))
+                )
 
             try:
                 model, runtime_kwargs = self._resolve_session_agent_runtime(
@@ -19118,6 +20832,44 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _approval_session_key = session_key or ""
             _approval_session_token = set_current_session_key(_approval_session_key)
             register_gateway_notify(_approval_session_key, _approval_notify_sync)
+            _skill_nudge_original = getattr(agent, "_skill_nudge_interval", 0)
+            if (
+                source.platform in {Platform.WHATSAPP, Platform.TELEGRAM}
+                and not self._explicit_skill_development_request(message)
+            ):
+                # Disable only for this turn because gateway agents are cached.
+                # This prevents ordinary social research from spawning the
+                # autonomous skill-review fork while preserving an explicit
+                # user-directed skill-development turn.
+                agent._skill_nudge_interval = 0
+            _foreground_timeout_original = None
+            _foreground_watchdog_timer = None
+            _foreground_watchdog_fired = threading.Event()
+            if max_iterations_override is not None:
+                _foreground_timeout_original = (
+                    agent._compute_non_stream_stale_timeout
+                )
+                _foreground_provider_timeout = max(
+                    1.0, float(max_elapsed_seconds_override or 60.0)
+                )
+                agent._compute_non_stream_stale_timeout = lambda payload: min(
+                    _foreground_provider_timeout,
+                    float(_foreground_timeout_original(payload)),
+                )
+                def _expire_social_foreground() -> None:
+                    _foreground_watchdog_fired.set()
+                    logger.warning(
+                        "social_work foreground elapsed watchdog expired; "
+                        "requesting cooperative agent interrupt"
+                    )
+                    agent.interrupt()
+
+                _foreground_watchdog_timer = threading.Timer(
+                    max(1.0, float(max_elapsed_seconds_override or 75.0)),
+                    _expire_social_foreground,
+                )
+                _foreground_watchdog_timer.daemon = True
+                _foreground_watchdog_timer.start()
             try:
                 # If _prepare_inbound_message_text buffered image paths for native
                 # attachment, wrap the user turn as an OpenAI-style multimodal
@@ -19168,6 +20920,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
                 result = agent.run_conversation(_api_run_message, **_conversation_kwargs)
             finally:
+                agent._skill_nudge_interval = _skill_nudge_original
+                if _foreground_timeout_original is not None:
+                    agent._compute_non_stream_stale_timeout = (
+                        _foreground_timeout_original
+                    )
+                if _foreground_watchdog_timer is not None:
+                    _foreground_watchdog_timer.cancel()
+                if _foreground_watchdog_fired.is_set():
+                    agent.clear_interrupt()
                 unregister_gateway_notify(_approval_session_key)
                 # Cancel any pending clarify entries so blocked agent
                 # threads don't hang past the end of the run (interrupt,
