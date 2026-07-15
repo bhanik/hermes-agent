@@ -33,6 +33,7 @@ def test_v1_contract_inventory_is_complete_and_blocking():
         *(f"UC-{value:03d}" for value in range(1, 9)),
         *(f"UC-{value}" for value in range(101, 107)),
         *(f"UC-{value}" for value in range(201, 209)),
+        *(f"UC-{value}" for value in range(210, 220)),
         *(f"UC-{value}" for value in range(301, 309)),
         *(f"UC-{value}" for value in range(401, 408)),
         *(f"UC-{value}" for value in range(501, 507)),
@@ -40,7 +41,7 @@ def test_v1_contract_inventory_is_complete_and_blocking():
     }
     ids = {row["id"] for row in workflows}
     assert ids == expected
-    assert len(workflows) == len(ids) == 47
+    assert len(workflows) == len(ids) == 57
     for workflow in workflows:
         assert REQUIRED_FIELDS <= workflow.keys(), workflow["id"]
         assert workflow["criticality"] == "BLOCKING_CRITICAL"

@@ -63,6 +63,8 @@ SENSITIVE_ENV_NAMES = {
 HASHED_SOURCES = (
     "agent/prompt_builder.py",
     "gateway/direct_calendar_delivery.py",
+    "gateway/public_metadata.py",
+    "gateway/request_constraints.py",
     "gateway/social_source.py",
     "gateway/social_work_orchestrator.py",
     "gateway/run.py",
@@ -75,6 +77,8 @@ HASHED_SOURCES = (
     "tests/user_critical/test_contracts.py",
     "tests/user_critical/test_workflows.py",
     "scripts/run_user_critical_regression_suite.py",
+    "scripts/whatsapp-bridge/bridge_helpers.js",
+    "scripts/whatsapp-bridge/bridge_preview_regression.test.mjs",
 )
 
 

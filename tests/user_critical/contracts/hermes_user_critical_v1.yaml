@@ -1,5 +1,5 @@
 schema_version: hermes.user-critical.v1
-contract_version: 1.0.0
+contract_version: 1.1.0
 policy: >-
   No feature, refactor, routing, model, state-migration, delivery, or platform
   change may activate when it breaks a BLOCKING_CRITICAL workflow.
@@ -238,6 +238,113 @@ workflows:
     required_owner: social_source_normalizer
     required_side_effects: [normalized evidence, bounded direct handling]
     forbidden_side_effects: [platform_specific_assumption, background_handoff, external_network, production_state_write]
+
+  # UC-209 is intentionally not represented by a synthetic approximation.
+  # It remains a blocking qualification gap until an authorized disposable
+  # public post produces a reviewed production-shaped Baileys replay fixture.
+
+  - <<: *blocking_critical
+    id: UC-210
+    mode: social
+    user_intent: sparse social event preview with public HTML unavailable
+    representative_input: URL-only public Instagram preview plus explicit four-field extraction
+    required_owner: deterministic_public_metadata
+    forbidden_owners: [normal_agent, background_worker]
+    required_side_effects: [one visible bounded failure]
+    forbidden_side_effects: [model_call, tool_call, calendar_mutation, reminder_create, research_enqueue, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, isolated dependency-unavailable result]
+
+  - <<: *blocking_critical
+    id: UC-211
+    mode: social
+    user_intent: preserve negated research Calendar and reminder constraints
+    representative_input: "Extract four event fields. Do not create a calendar event, reminder, or background research task."
+    required_owner: deterministic_constraint_parser
+    required_side_effects: [structured monotonic no_calendar, structured monotonic no_reminder, structured monotonic no_background]
+    forbidden_side_effects: [calendar_mutation, reminder_create, research_enqueue, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, router handoff action filtering]
+
+  - <<: *blocking_critical
+    id: UC-212
+    mode: social
+    user_intent: foreground watchdog interruption has visible terminal outcome
+    representative_input: interrupted agent result after model work
+    required_owner: gateway_finalizer
+    required_side_effects: [one visible safe failure]
+    forbidden_side_effects: [empty_terminal_response, internal_interrupt_sentinel, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, sanitizer and finalizer path]
+
+  - <<: *blocking_critical
+    id: UC-213
+    mode: social
+    user_intent: optional extraction dependency unavailable
+    representative_input: explicit four-field extraction with failing bounded fetcher
+    required_owner: deterministic_public_metadata
+    required_side_effects: [one visible bounded failure]
+    forbidden_side_effects: [silent_failure, model_call, tool_call, background_handoff, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, gateway fast-path exception boundary]
+
+  - <<: *blocking_critical
+    id: UC-214
+    mode: social
+    user_intent: OpenGraph and JSON-LD fast-path correctness and budget
+    representative_input: bounded public Event JSON-LD fixture
+    required_owner: deterministic_public_metadata
+    required_side_effects: [four extracted event fields, zero model calls, zero tool calls]
+    forbidden_side_effects: [broad_search, firecrawl_dependency, background_handoff, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, real parser, one fake transport result]
+
+  - <<: *blocking_critical
+    id: UC-215
+    mode: social
+    user_intent: direct answer and Link Curator capture coexist
+    representative_input: bounded event extraction with fake idempotent capture adapter
+    required_owner: deterministic_public_metadata
+    required_side_effects: [direct answer before capture, one post-delivery capture]
+    forbidden_side_effects: [foreground_capture_block, duplicate_capture, research_enqueue, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, post-delivery callback boundary]
+
+  - <<: *blocking_critical
+    id: UC-216
+    mode: social
+    user_intent: deterministic extraction reaches outbound delivery boundary
+    representative_input: bounded event extraction through fake WhatsApp adapter
+    required_owner: deterministic_public_metadata
+    required_side_effects: [one outbound adapter invocation, one successful delivery-ledger result]
+    forbidden_side_effects: [duplicate_delivery, empty_terminal_response, external_network, production_state_write]
+    required_evidence: [TRUE_BOUNDARY_END_TO_END, fake outbound adapter, delivery ledger]
+
+  - <<: *blocking_critical
+    id: UC-217
+    mode: social
+    user_intent: URL-only WhatsApp preview has truthful provenance
+    representative_input: sparse matchedText Baileys wrapper without externalAdReply evidence
+    required_owner: whatsapp_bridge_normalizer
+    required_side_effects: [matched-text provenance, false description evidence]
+    forbidden_side_effects: [false external-ad provenance, fabricated metadata, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, real Node bridge helper]
+    dependencies: [python, pytest, node]
+
+  - <<: *blocking_critical
+    id: UC-218
+    mode: social
+    user_intent: wrapped quoted or forwarded social preview keeps evidence boundaries
+    representative_input: forwarded Baileys externalAdReply wrapper
+    required_owner: whatsapp_bridge_normalizer
+    required_side_effects: [visible text separate from preview evidence, retained forward metadata]
+    forbidden_side_effects: [preview_as_user_instruction, fabricated metadata, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, real Node bridge helper]
+    dependencies: [python, pytest, node]
+
+  - <<: *blocking_critical
+    id: UC-219
+    mode: social
+    user_intent: simple extraction avoids unrelated machinery
+    representative_input: complete native preview plus explicit four-field extraction
+    required_owner: deterministic_public_metadata
+    required_side_effects: [zero model calls, zero tool calls, zero public requests]
+    forbidden_side_effects: [skill_load, agent_construction, background_orchestration, external_network, production_state_write]
+    required_evidence: [SYNTHETIC_CONTRACT, uninitialized runner fast path]
 
   - <<: *blocking_critical
     id: UC-301

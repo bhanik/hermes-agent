@@ -4,13 +4,15 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import yaml
 
 from agent.prompt_builder import build_context_files_prompt
-from gateway.config import Platform
+from gateway.config import Platform, PlatformConfig
 from gateway.direct_calendar_delivery import (
     CalendarAdapterError,
     CalendarAdapterResult,
@@ -21,9 +23,26 @@ from gateway.direct_calendar_delivery import (
     calendar_action_key,
     parse_direct_calendar_request,
 )
-from gateway.platforms.base import MessageEvent
-from gateway.run import GatewayRunner
-from gateway.session import SessionSource
+from gateway.platforms.base import (
+    BasePlatformAdapter,
+    MessageEvent,
+    ProcessingOutcome,
+    SendResult,
+)
+from gateway.public_metadata import (
+    EventFacts,
+    PublicFetchResult,
+    PublicMetadata,
+    extract_public_event_request,
+    parse_public_metadata_html,
+)
+from gateway.request_constraints import filter_requested_actions, parse_negative_constraints
+from gateway.run import (
+    GatewayRunner,
+    _normalize_empty_agent_response,
+    _sanitize_gateway_final_response,
+)
+from gateway.session import SessionSource, build_session_key
 from gateway.social_source import canonicalize_public_url, normalize_social_source
 from gateway.social_work_orchestrator import (
     FOREGROUND_BOUNDED,
@@ -367,6 +386,60 @@ def _preview_event(*, url: str, title: str = "", description: str = "", **extra)
     )
 
 
+EVENT_EXTRACTION_REQUEST = (
+    "https://www.instagram.com/p/disposable-fixture/ Extract the title, date, "
+    "time and location from this post. Do not create a calendar event, reminder "
+    "or background research task."
+)
+
+
+def _complete_event_metadata(title: str = "Boundary Event") -> PublicMetadata:
+    return PublicMetadata(event=EventFacts(
+        title=title,
+        date="July 18, 2026",
+        time="11:00 AM–8:00 PM",
+        location="Dolly Park, 6201 Lafayette Ave, Newark, CA",
+    ))
+
+
+class CriticalBoundaryAdapter(BasePlatformAdapter):
+    def __init__(self):
+        super().__init__(
+            PlatformConfig(enabled=True, token="fixture-token", typing_indicator=False),
+            Platform.WHATSAPP,
+        )
+        self.delivery_ledger: list[dict] = []
+        self.processing: list[tuple] = []
+
+    async def connect(self):
+        return True
+
+    async def disconnect(self):
+        return None
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        result = SendResult(success=True, message_id="fixture-delivery-1")
+        self.delivery_ledger.append({
+            "chat_id": chat_id,
+            "content": content,
+            "success": result.success,
+            "message_id": result.message_id,
+        })
+        return result
+
+    async def send_typing(self, chat_id, metadata=None):
+        return None
+
+    async def get_chat_info(self, chat_id):
+        return {"id": chat_id}
+
+    async def on_processing_start(self, event):
+        self.processing.append(("start", event.message_id))
+
+    async def on_processing_complete(self, event, outcome):
+        self.processing.append(("complete", event.message_id, outcome))
+
+
 class FakeDurablePublisher:
     """Isolated Link Curator/LLMWiki boundary with durable idempotency."""
 
@@ -554,6 +627,177 @@ def _run_social(workflow_id: str, tmp_path: Path, monkeypatch) -> None:
         assert source.normalized_source_type == "single_post"
         assert source.canonical_url == "https://events.example.org/night-out"
         assert source.completeness["subject_status"] == "identified"
+        return
+    if workflow_id == "UC-210":
+        result = extract_public_event_request(
+            EVENT_EXTRACTION_REQUEST,
+            {"canonical_url": "https://www.instagram.com/p/disposable-fixture/"},
+            fetcher=lambda _url: PublicFetchResult("blocked"),
+        )
+        assert result.handled and result.response
+        assert "Missing:" in result.response
+        assert result.external_requests == 1
+        return
+    if workflow_id == "UC-211":
+        constraints = parse_negative_constraints(EVENT_EXTRACTION_REQUEST)
+        assert constraints["no_calendar"]
+        assert constraints["no_reminder"]
+        assert constraints["no_background"]
+        assert filter_requested_actions(
+            ["extract", "research", "calendar_create", "create_reminder"],
+            constraints,
+        ) == ["extract"]
+        assert not GatewayRunner._social_watchdog_may_handoff({
+            "typed_actions": ["research"],
+            "negative_constraints": constraints,
+        })
+        return
+    if workflow_id == "UC-212":
+        response = _normalize_empty_agent_response(
+            {"api_calls": 3, "interrupted": True}, "", history_len=3
+        )
+        assert response and "interrupted" in response.casefold()
+        sanitized = _sanitize_gateway_final_response(
+            Platform.WHATSAPP,
+            "Operation interrupted: waiting for model response (1.7s elapsed).",
+        )
+        assert sanitized and "interrupted" in sanitized.casefold()
+        return
+    if workflow_id == "UC-213":
+        runner = object.__new__(GatewayRunner)
+        runner._adapter_for_source = lambda _source: None
+        runner._public_metadata_fetcher = lambda _url: (_ for _ in ()).throw(
+            RuntimeError("fixture optional dependency unavailable")
+        )
+        response = asyncio.run(
+            runner._maybe_handle_deterministic_public_event_extraction(
+                _ordinary_event(EVENT_EXTRACTION_REQUEST)
+            )
+        )
+        assert response and "did not create or queue anything" in response
+        return
+    if workflow_id == "UC-214":
+        document = """
+        <meta property="og:title" content="Bay Area International Kite Festival 2026">
+        <script type="application/ld+json">
+        {"@type":"Event","name":"Bay Area International Kite Festival 2026",
+         "startDate":"2026-07-18T11:00:00-07:00",
+         "endDate":"2026-07-18T20:00:00-07:00",
+         "location":{"name":"Dolly Park","address":{"streetAddress":"6201 Lafayette Ave","addressLocality":"Newark","addressRegion":"CA"}}}
+        </script>
+        """
+        started = time.monotonic()
+        metadata = parse_public_metadata_html(document, "https://example.org/event")
+        result = extract_public_event_request(
+            EVENT_EXTRACTION_REQUEST,
+            {},
+            fetcher=lambda _url: PublicFetchResult("accessible", metadata),
+        )
+        assert time.monotonic() - started < 1.0
+        assert result.facts == EventFacts(
+            title="Bay Area International Kite Festival 2026",
+            date="July 18, 2026",
+            time="11:00 AM–8:00 PM",
+            location="Dolly Park, 6201 Lafayette Ave, Newark, CA",
+        )
+        assert result.external_requests == 1
+        return
+    if workflow_id == "UC-215":
+        class CallbackAdapter:
+            _active_sessions = {}
+            callback = None
+
+            def register_post_delivery_callback(self, _key, callback, **_kwargs):
+                self.callback = callback
+
+        adapter = CallbackAdapter()
+        runner = object.__new__(GatewayRunner)
+        captures: list[tuple[str, str]] = []
+        runner._adapter_for_source = lambda _source: adapter
+        runner._session_key_for_source = lambda _source: "fixture-session"
+        runner._capture_public_metadata_source = (
+            lambda url, title: captures.append((url, title)) or True
+        )
+        runner._public_metadata_fetcher = lambda _url: PublicFetchResult(
+            "accessible", _complete_event_metadata()
+        )
+        response = asyncio.run(
+            runner._maybe_handle_deterministic_public_event_extraction(
+                _ordinary_event(EVENT_EXTRACTION_REQUEST)
+            )
+        )
+        assert response and captures == [] and adapter.callback is not None
+        asyncio.run(adapter.callback())
+        assert len(captures) == 1
+        return
+    if workflow_id == "UC-216":
+        adapter = CriticalBoundaryAdapter()
+        runner = object.__new__(GatewayRunner)
+        captures: list[tuple[str, str]] = []
+        runner._adapter_for_source = lambda _source: adapter
+        runner._session_key_for_source = build_session_key
+        runner._capture_public_metadata_source = (
+            lambda url, title: captures.append((url, title)) or True
+        )
+        runner._public_metadata_fetcher = lambda _url: PublicFetchResult(
+            "accessible", _complete_event_metadata()
+        )
+        event = _ordinary_event(EVENT_EXTRACTION_REQUEST)
+        event.message_id = "fixture-boundary-message"
+        adapter.set_message_handler(
+            runner._maybe_handle_deterministic_public_event_extraction
+        )
+        asyncio.run(
+            adapter._process_message_background(event, build_session_key(event.source))
+        )
+        assert len(adapter.delivery_ledger) == 1
+        assert adapter.delivery_ledger[0]["success"] is True
+        assert len(captures) == 1
+        assert adapter.processing[-1] == (
+            "complete", "fixture-boundary-message", ProcessingOutcome.SUCCESS
+        )
+        return
+    if workflow_id in {"UC-217", "UC-218"}:
+        repo = Path(__file__).resolve().parents[2]
+        if workflow_id == "UC-217":
+            pattern = "URL-only matchedText"
+            test_file = repo / "scripts/whatsapp-bridge/bridge_preview_regression.test.mjs"
+        else:
+            pattern = "forwarded Baileys externalAdReply"
+            test_file = repo / "scripts/whatsapp-bridge/bridge.ownership.test.mjs"
+        completed = subprocess.run(
+            ["node", "--test", f"--test-name-pattern={pattern}", str(test_file)],
+            cwd=repo,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr[-1000:]
+        assert "pass 1" in completed.stdout
+        return
+    if workflow_id == "UC-219":
+        runner = object.__new__(GatewayRunner)
+        runner._adapter_for_source = lambda _source: None
+        runner._public_metadata_fetcher = lambda _url: (_ for _ in ()).throw(
+            AssertionError("complete native evidence must not fetch")
+        )
+        event = _ordinary_event(
+            EVENT_EXTRACTION_REQUEST,
+            link_preview={
+                "title": "Native Event",
+                "description": (
+                    "July 18, 2026 | 11:00 AM–8:00 PM | Location: Dolly Park"
+                ),
+            },
+        )
+        response = asyncio.run(
+            runner._maybe_handle_deterministic_public_event_extraction(event)
+        )
+        assert response and "Title: Native Event" in response
+        assert not hasattr(runner, "_social_research_task_store")
+        assert not hasattr(runner, "_running_agents")
         return
     raise AssertionError(workflow_id)
 

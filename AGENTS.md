@@ -14,6 +14,15 @@ worker before activation or release. Any failing or unqualified
 to make a change pass; intentional behavior changes require explicit approval
 and contract versioning. See `docs/USER_CRITICAL_REGRESSION_POLICY.md`.
 
+Maintain a versioned capability and contract inventory for user-facing
+workflows. External integrations need honestly labeled production-shaped
+replays, sparse/dependency/timeout/restart coverage, and controlled live-canary
+evidence; a synthetic approximation is never production-shaped. A test is
+end-to-end only when it reaches the outbound adapter and verifies its
+delivery/result ledger. Every accepted foreground turn needs a visible terminal
+outcome or an explicit recorded blocked/cancelled state, and simple workflows
+must stay on the smallest execution path that satisfies their contract.
+
 ## What Hermes Is
 
 Hermes is a personal AI agent that runs the same agent core across a CLI, a

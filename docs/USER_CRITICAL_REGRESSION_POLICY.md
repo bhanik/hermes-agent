@@ -58,3 +58,62 @@ or publication mutations. It records commit identity, source hashes, per-
 workflow results, elapsed time, and machine-readable JSON and JUnit evidence.
 The two final qualification runs must use the same frozen commit, source
 hashes, and fixtures.
+
+## Coverage qualification
+
+Every user-critical workflow must be classified as exactly one of:
+
+- `SYNTHETIC_UNIT`
+- `SYNTHETIC_CONTRACT`
+- `PRODUCTION_SHAPED_REPLAY`
+- `TRUE_BOUNDARY_END_TO_END`
+- `CONTROLLED_LIVE_CANARY`
+
+These classifications are evidence levels, not interchangeable labels. A
+hand-built or normalized object is synthetic even when it closely resembles a
+live payload. A fixture is production-shaped only when it was captured through
+the real integration boundary, retains the original wrapper and field-presence
+shape, and has a reviewed redaction audit. A test is end-to-end only when it
+executes the outbound adapter and verifies the corresponding delivery/result
+ledger. Repeating an incomplete suite proves repeatability, not coverage.
+
+External-integration contracts require sparse and malformed payloads,
+dependency failure, timeout, negative constraints, restart/replay, duplicate
+suppression, and visible terminal failure coverage. An integration remains
+unqualified until both a production-shaped replay and a controlled live canary
+pass. Missing evidence is a blocking qualification gap; it must not be replaced
+with a synthetic approximation carrying a stronger label.
+
+## Execution and performance contracts
+
+Each request class must declare its execution lane and blocking latency/resource
+budget. Deterministic local-evidence work must not initialize an agent, load
+unrelated skills, or start background orchestration. Optional dependencies and
+capture/enrichment work must remain outside the synchronous critical path unless
+the current request requires them. Any budget adjustment requires contract
+versioning, measurements, and explicit approval.
+
+Every accepted foreground turn must terminate in a delivered success, delivered
+explicit failure, delivered explicit safe deferral, recorded delivery-blocked
+state, or intentional cancellation. Sanitization may replace unsafe internal
+text, but it must never convert the only terminal response into silence.
+
+## Production-shaped fixture capture
+
+Capture is disabled by default and requires a short-lived one-shot maintenance
+authorization scoped to an exact disposable public source. It must automatically
+disable after the authorized count, retain wrapper shape, omit raw media bytes,
+hash identities, redact credentials and private URLs, remove secret query
+parameters, write mode `0600`, and emit a machine-readable redaction audit.
+Approved fixtures are immutable and versioned with their integration and
+library/schema version. Protected historical URLs must never be replayed merely
+to create a fixture.
+
+## Activation evidence
+
+Qualification records the candidate source manifest, fixture manifest, loaded
+runtime hashes, rollback plan, and a transactional campaign checkpoint. Source
+on disk is not proof of loaded runtime. Activation requires two complete
+one-worker critical passes against the same frozen commit and fixtures, followed
+by service-health checks and a bounded observation period. Critical tests may
+not be weakened, reclassified, or bypassed to permit activation.
