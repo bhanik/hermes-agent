@@ -33,6 +33,7 @@ import qrcode from 'qrcode-terminal';
 import { matchesAllowedUser, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
+import { captureAuthorizedBaileysFixture } from './fixture_capture.js';
 import {
   buildPollPayload,
   buildLocationPayload,
@@ -77,6 +78,9 @@ const FORWARD_OWNER_MESSAGES =
 
 const PORT = parseInt(getArg('port', '3000'), 10);
 const SESSION_DIR = getArg('session', path.join(process.env.HOME || '~', '.hermes', 'whatsapp', 'session'));
+// Disabled by default.  A capture requires an explicit 0600 one-shot
+// authorization file with an exact disposable public URL and short expiry.
+const FIXTURE_CAPTURE_AUTHORIZATION = getArg('fixture-capture-authorization', '');
 // Cache directories: the Python gateway passes the profile-aware paths via
 // env (HERMES_HOME-aware, new cache/ layout).  Fall back to the legacy
 // hardcoded locations for bridges launched outside the gateway.
@@ -517,10 +521,27 @@ async function startSocket() {
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  sock.ev.on('messages.upsert', async (upsert) => {
+    const { messages, type } = upsert;
     // In self-chat mode, your own messages commonly arrive as 'append' rather
     // than 'notify'. Accept both and filter agent echo-backs below.
     if (type !== 'notify' && type !== 'append') return;
+
+    if (FIXTURE_CAPTURE_AUTHORIZATION) {
+      try {
+        const capture = captureAuthorizedBaileysFixture({
+          payload: upsert,
+          authorizationPath: FIXTURE_CAPTURE_AUTHORIZATION,
+          libraryVersion: version.join('.'),
+        });
+        if (capture.captured) {
+          console.warn('[bridge] captured one redacted production-shaped fixture; authorization auto-disabled');
+        }
+      } catch (err) {
+        // Fixture maintenance must never disrupt message delivery.
+        console.warn('[bridge] fixture capture failed safely:', err?.message || err);
+      }
+    }
 
     const botIds = Array.from(new Set([
       normalizeWhatsAppId(sock.user?.id),

@@ -209,6 +209,10 @@ export function normalizeLinkPreview(extendedText = {}, cacheDirs = {}, timestam
   const creator = boundedPreviewText(external.creator || external.username, 300);
   const thumbnailValue = external.thumbnail ?? external.jpegThumbnail;
   const thumbnail = persistPreviewThumbnail(thumbnailValue, cacheDirs);
+  const hasExternalAdReplyEvidence = Boolean(
+    sourceUrl || title || description || sourceName || siteName || creator
+    || Object.keys(thumbnail).length
+  );
   const hasAny = Boolean(
     matchedText || sourceUrl || canonicalUrl || title || description || sourceName
     || siteName || creator || Object.keys(thumbnail).length
@@ -234,9 +238,11 @@ export function normalizeLinkPreview(extendedText = {}, cacheDirs = {}, timestam
     external_ad_reply_title: title,
     external_ad_reply_body: description,
     external_ad_reply_source_url: sourceUrl,
-    provenance: 'whatsapp_baileys_external_ad_reply',
+    provenance: hasExternalAdReplyEvidence
+      ? 'whatsapp_baileys_external_ad_reply'
+      : 'whatsapp_baileys_matched_text',
     captured_at: capturedAt,
-    description_is_preview_evidence: true,
+    description_is_preview_evidence: Boolean(description),
     thumbnail_present: Boolean(thumbnail.thumbnail_path),
     thumbnail_path: thumbnail.thumbnail_path || '',
     thumbnail_sha256: thumbnail.thumbnail_sha256 || '',

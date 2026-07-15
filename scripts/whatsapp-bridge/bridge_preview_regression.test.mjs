@@ -63,3 +63,17 @@ test('malformed and oversized thumbnails stay metadata-only', () => {
     assert.equal(preview.thumbnail_path, '');
   }
 });
+
+test('URL-only matchedText has truthful provenance and no description evidence', () => {
+  const preview = normalizeLinkPreview({
+    text: 'https://instagram.com/p/sparse-fixture/',
+    matchedText: 'https://instagram.com/p/sparse-fixture/',
+    contextInfo: { externalAdReply: {} },
+  });
+
+  assert.equal(preview.canonical_url, 'https://instagram.com/p/sparse-fixture/');
+  assert.equal(preview.provenance, 'whatsapp_baileys_matched_text');
+  assert.equal(preview.description_is_preview_evidence, false);
+  assert.equal(preview.external_ad_reply_title, '');
+  assert.equal(preview.external_ad_reply_body, '');
+});
