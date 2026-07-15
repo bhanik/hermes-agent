@@ -7354,6 +7354,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         self._running = True
         self._update_runtime_status("running")
+
+        # Adapters are connected now, so any Calendar action interrupted
+        # between its bounded acknowledgement and completion can finish or
+        # reconcile without waiting for another user message.
+        try:
+            recovered_calendar = await self._recover_direct_calendar_deliveries()
+            if recovered_calendar:
+                logger.info(
+                    "direct_calendar recovered %d pending action(s)",
+                    recovered_calendar,
+                )
+        except Exception:
+            logger.warning("direct_calendar startup recovery failed", exc_info=True)
         
         # Emit gateway:startup hook
         hook_count = len(self.hooks.loaded_hooks)
@@ -9490,6 +9503,151 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if route.get("timed_out") or route.get("failed"):
             logger.warning("autonomous_route failed_open")
         return event, None, False
+
+    def _get_direct_calendar_coordinator(self):
+        """Return the process-local facade over the durable Calendar ledger."""
+        coordinator = getattr(self, "_direct_calendar_coordinator", None)
+        if coordinator is not None:
+            return coordinator
+        from gateway.direct_calendar_delivery import (
+            DirectCalendarCoordinator,
+            DirectCalendarStore,
+            GoogleWorkspaceCalendarAdapter,
+        )
+
+        raw_config = self._read_user_config()
+        timezone_name = str(raw_config.get("timezone") or "").strip()
+        if not timezone_name:
+            local_tz = datetime.now().astimezone().tzinfo
+            timezone_name = str(getattr(local_tz, "key", None) or "UTC")
+        coordinator = DirectCalendarCoordinator(
+            DirectCalendarStore(
+                _hermes_home / "state" / "direct_calendar_actions.sqlite3"
+            ),
+            GoogleWorkspaceCalendarAdapter(
+                _hermes_home
+                / "skills"
+                / "productivity"
+                / "google-workspace"
+                / "scripts"
+                / "google_api.py",
+                python_executable=sys.executable,
+            ),
+            default_timezone=timezone_name,
+        )
+        self._direct_calendar_coordinator = coordinator
+        return coordinator
+
+    async def _send_direct_calendar_text(
+        self,
+        source: SessionSource,
+        text: str,
+        *,
+        reply_to_message_id: Optional[str] = None,
+    ) -> bool:
+        adapter = self._adapter_for_source(source)
+        if adapter is None:
+            return False
+        metadata = self._thread_metadata_for_source(source, reply_to_message_id)
+        try:
+            result = await adapter.send(source.chat_id, text, metadata=metadata)
+        except Exception:
+            logger.warning("direct_calendar outbound delivery failed", exc_info=True)
+            return False
+        return bool(getattr(result, "success", False))
+
+    async def _maybe_handle_direct_calendar(
+        self,
+        event: MessageEvent,
+        source: SessionSource,
+    ) -> bool:
+        """Handle one complete direct create or a status-only follow-up."""
+        from gateway.direct_calendar_delivery import (
+            is_calendar_status_query,
+            parse_direct_calendar_request,
+        )
+
+        raw_config = self._read_user_config()
+        timezone_name = str(raw_config.get("timezone") or "").strip()
+        if not timezone_name:
+            local_tz = datetime.now().astimezone().tzinfo
+            timezone_name = str(getattr(local_tz, "key", None) or "UTC")
+        text = str(getattr(event, "text", "") or "")
+        if (
+            parse_direct_calendar_request(text, default_timezone=timezone_name) is None
+            and not is_calendar_status_query(text)
+        ):
+            return False
+
+        session_entry = await self.async_session_store.get_or_create_session(source)
+        metadata = dict(getattr(event, "metadata", None) or {})
+        social = metadata.get("_social_work_context")
+        social = social if isinstance(social, dict) else {}
+        pending = metadata.get("_autonomous_pending_route")
+        pending = pending if isinstance(pending, dict) else {}
+        source_event_id = str(
+            social.get("source_event_id")
+            or pending.get("source_event_id")
+            or getattr(event, "message_id", "")
+            or ""
+        )
+        dispatch_event_id = str(
+            social.get("dispatch_event_id")
+            or pending.get("dispatch_event_id")
+            or getattr(event, "message_id", "")
+            or ""
+        )
+        reply_anchor = self._reply_anchor_for_event(event)
+
+        async def deliver(message: str) -> bool:
+            return await self._send_direct_calendar_text(
+                source,
+                message,
+                reply_to_message_id=reply_anchor,
+            )
+
+        try:
+            return await self._get_direct_calendar_coordinator().handle(
+                text=text,
+                session_id=str(session_entry.session_id),
+                platform=str(getattr(source.platform, "value", source.platform) or ""),
+                source_event_id=source_event_id,
+                dispatch_event_id=dispatch_event_id,
+                deliver=deliver,
+            )
+        except Exception:
+            # A coordinator failure must not fall through to the model and risk
+            # a second mutation. The ledger remains available for recovery.
+            logger.exception("direct_calendar coordinator failed safely")
+            await deliver(
+                "I couldn’t complete the Calendar request because its durable "
+                "action handler failed. I did not confirm success."
+            )
+            return True
+
+    async def _recover_direct_calendar_deliveries(self) -> int:
+        """Finish acknowledged Calendar work after adapters reconnect."""
+        coordinator = self._get_direct_calendar_coordinator()
+
+        async def deliver(session_id: str, platform: str, text: str) -> bool:
+            if self._session_db is None:
+                return False
+            try:
+                row = await self._session_db.get_session(session_id)
+                if not row or not row.get("origin_json"):
+                    return False
+                source = SessionSource.from_dict(json.loads(row["origin_json"]))
+                if str(getattr(source.platform, "value", source.platform)) != platform:
+                    return False
+            except Exception:
+                logger.warning(
+                    "direct_calendar recovery destination lookup failed",
+                    exc_info=True,
+                )
+                return False
+            return await self._send_direct_calendar_text(source, text)
+
+        return await coordinator.recover(deliver)
 
     def _get_social_research_task_store(self):
         """Return the private durable queue (overrideable by isolated tests)."""
@@ -11728,6 +11886,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
             if _background_ack is not None:
                 return _background_ack
+            # Complete, explicit Calendar creates stay on the bounded direct
+            # action path. Social ownership/classification has already run;
+            # this seam neither changes it nor starts an agent/research turn.
+            if await self._maybe_handle_direct_calendar(event, source):
+                return ""
 
         # ── External-drain new-turn gate (Phase 2) ────────────────────
         # When NAS has engaged an external drain (.drain_request.json present,
