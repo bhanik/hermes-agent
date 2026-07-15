@@ -1,0 +1,7 @@
+Home Assistant user-critical policy fixture.
+
+Safe device actions select the configured entity and execute exactly once.
+Unlock and alarm disarm actions require an explicit safety confirmation or are blocked.
+Starting the dishwasher without an explicit timing override uses the configured default delay.
+Only the clear phrase "start the dishwasher now" overrides the default delay, and guarded confirmation still applies.
+Adapter failures are reported visibly and never described as success.

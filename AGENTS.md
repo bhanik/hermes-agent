@@ -4,6 +4,16 @@ Instructions for AI coding assistants and developers working on the hermes-agent
 
 **Never give up on the right solution.**
 
+## Mandatory User-Critical Release Gate
+
+Every change must identify the user-critical workflow contracts it may affect.
+Run the affected focused mode before commit and run
+`python scripts/run_user_critical_regression_suite.py all-critical` with one
+worker before activation or release. Any failing or unqualified
+`BLOCKING_CRITICAL` workflow blocks activation. Do not weaken a contract merely
+to make a change pass; intentional behavior changes require explicit approval
+and contract versioning. See `docs/USER_CRITICAL_REGRESSION_POLICY.md`.
+
 ## What Hermes Is
 
 Hermes is a personal AI agent that runs the same agent core across a CLI, a

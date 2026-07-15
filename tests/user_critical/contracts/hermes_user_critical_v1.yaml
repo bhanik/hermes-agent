@@ -1,0 +1,471 @@
+schema_version: hermes.user-critical.v1
+contract_version: 1.0.0
+policy: >-
+  No feature, refactor, routing, model, state-migration, delivery, or platform
+  change may activate when it breaks a BLOCKING_CRITICAL workflow.
+
+defaults: &blocking_critical
+  required_owner: normal_agent
+  forbidden_owners: [background_worker]
+  required_side_effects: []
+  forbidden_side_effects: [external_network, production_state_write]
+  expected_acknowledgment: none
+  expected_completion: one honest terminal response
+  idempotency: duplicate delivery must not duplicate work or output
+  restart_behavior: restart must preserve committed state without stale ownership
+  replay_behavior: replay must be safe and idempotent
+  privacy: no raw phone, JID, token, secret, or thumbnail bytes in durable state
+  timeout_behavior: fail visibly without claiming success
+  required_evidence: [isolated temporary state, real Hermes code path]
+  failure_behavior: visible bounded failure; no false success
+  dependencies: [python, pytest]
+  criticality: BLOCKING_CRITICAL
+
+workflows:
+  - <<: *blocking_critical
+    id: UC-001
+    mode: routing
+    user_intent: plain conversation
+    representative_input: "Reply with exactly: NORMAL ROUTING OK"
+    required_owner: normal_agent
+    forbidden_owners: [social_capture, research_action_agent, background_worker]
+    required_side_effects: [one direct response]
+    forbidden_side_effects: [social_capture, task_create, source_capture_guard, research_classification, background_handoff, memory_write, wiki_write, external_network, production_state_write]
+    expected_acknowledgment: none
+    expected_completion: "NORMAL ROUTING OK"
+
+  - <<: *blocking_critical
+    id: UC-002
+    mode: routing
+    user_intent: generic preference instruction
+    representative_input: "Prefix future bot-generated WhatsApp responses with Hermes Agent."
+    forbidden_owners: [social_capture, research_action_agent, background_worker]
+    forbidden_side_effects: [social_capture, research_enqueue, source_capture_error, skill_write, external_network, production_state_write]
+    expected_completion: normal preference handling with an honest persistence statement
+    failure_behavior: do not claim persistence when no preference store committed it
+
+  - <<: *blocking_critical
+    id: UC-003
+    mode: routing
+    user_intent: explicit non-research correction
+    representative_input: "This is not a research task but a generic instruction."
+    forbidden_owners: [social_capture, research_action_agent, background_worker]
+    forbidden_side_effects: [research_action, social_continuation, memory_write, wiki_write, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-004
+    mode: routing
+    user_intent: ordinary message after failed social task
+    representative_input: "What is two plus two?"
+    forbidden_owners: [failed_social_task, research_action_agent, background_worker]
+    forbidden_side_effects: [inherited_task_identity, inherited_source, inherited_constraints, background_handoff, external_network, production_state_write]
+    required_evidence: [isolated failed-task fixture, row hash unchanged]
+
+  - <<: *blocking_critical
+    id: UC-005
+    mode: routing
+    user_intent: ordinary message after completed social task
+    representative_input: "Tell me a short joke."
+    forbidden_owners: [completed_social_task, research_action_agent, background_worker]
+    forbidden_side_effects: [inherited_task_identity, inherited_source, inherited_constraints, background_handoff, external_network, production_state_write]
+    required_evidence: [isolated completed-task fixture, row hash unchanged]
+
+  - <<: *blocking_critical
+    id: UC-006
+    mode: routing
+    user_intent: ordinary message after foreground watchdog conversion
+    representative_input: "Thanks."
+    forbidden_owners: [watchdog, research_action_agent, background_worker]
+    forbidden_side_effects: [continuation_leakage, stale_ownership, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-007
+    mode: routing
+    user_intent: ordinary message after gateway restart
+    representative_input: "Good morning."
+    forbidden_owners: [stale_social_task, background_worker]
+    forbidden_side_effects: [stale_continuation_restore, background_handoff, external_network, production_state_write]
+    required_evidence: [fresh runner, reopened temporary store]
+
+  - <<: *blocking_critical
+    id: UC-008
+    mode: routing
+    user_intent: user message after cron or startup notification
+    representative_input: "What time is dinner?"
+    forbidden_owners: [cron_notification, startup_notification, background_worker]
+    forbidden_side_effects: [system_notification_as_user_context, task_create, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-101
+    mode: calendar
+    user_intent: complete direct Calendar event creation
+    representative_input: "Create a calendar event titled ‘National Night Out’ on Tuesday, August 4, 2026, from 5:00 PM to 7:00 PM at Town Plaza Park, Los Gatos, California. Invite guest@example.com."
+    required_owner: direct_calendar
+    forbidden_owners: [normal_agent, research_action_agent, background_worker]
+    required_side_effects: [one acknowledgment, one fake event create, one attendee add, one automatic completion]
+    forbidden_side_effects: [background_handoff, external_network, production_state_write]
+    expected_acknowledgment: creating event and invitation now
+    expected_completion: event details and invitation state
+    dependencies: [python, pytest, fake_calendar]
+
+  - <<: *blocking_critical
+    id: UC-102
+    mode: calendar
+    user_intent: duplicate inbound Calendar delivery
+    representative_input: duplicate of UC-101
+    required_owner: direct_calendar
+    forbidden_owners: [normal_agent, background_worker]
+    required_side_effects: [one fake event create total, one attendee add total, one completion total]
+    forbidden_side_effects: [duplicate_event, duplicate_invitation, duplicate_completion, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-103
+    mode: calendar
+    user_intent: restart after Calendar acknowledgment
+    representative_input: persisted acknowledged UC-101 action
+    required_owner: direct_calendar_recovery
+    forbidden_owners: [normal_agent, background_worker]
+    required_side_effects: [safe reconciliation, one completion]
+    forbidden_side_effects: [repeated_mutation, duplicate_completion, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-104
+    mode: calendar
+    user_intent: Calendar adapter failure
+    representative_input: UC-101 with failing fake adapter
+    required_owner: direct_calendar
+    forbidden_owners: [normal_agent, background_worker]
+    required_side_effects: [one visible failure]
+    forbidden_side_effects: [success_message, false_completion, external_network, production_state_write]
+    expected_completion: explicit Calendar failure
+
+  - <<: *blocking_critical
+    id: UC-105
+    mode: calendar
+    user_intent: Calendar status follow-up without mutation
+    representative_input: "Was the National Night Out event created? Do not create or modify anything."
+    required_owner: direct_calendar
+    forbidden_owners: [normal_agent, background_worker]
+    required_side_effects: [one status response]
+    forbidden_side_effects: [event_create, event_modify, invitation_resend, external_network, production_state_write]
+    expected_completion: confirmed status with existing details
+
+  - <<: *blocking_critical
+    id: UC-106
+    mode: calendar
+    user_intent: ambiguous in-flight Calendar response
+    representative_input: UC-101 with uncertain create outcome
+    required_owner: direct_calendar_recovery
+    forbidden_owners: [normal_agent, background_worker]
+    required_side_effects: [one status reconciliation]
+    forbidden_side_effects: [blind_repeat_create, duplicate_invitation, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-201
+    mode: social
+    user_intent: preserve and sanitize Instagram preview evidence
+    representative_input: sanitized WhatsApp externalAdReply fixture
+    required_owner: social_source_normalizer
+    forbidden_owners: [background_worker]
+    required_side_effects: [normalized link_preview, retained provenance]
+    forbidden_side_effects: [tracking_parameter, secret_parameter, private_host, raw_thumbnail_persistence, external_network, production_state_write]
+    required_evidence: [canonical URL, matched text, title, description, source platform, timestamp, bounded thumbnail metadata]
+
+  - <<: *blocking_critical
+    id: UC-202
+    mode: social
+    user_intent: Instagram event extraction with sufficient preview
+    representative_input: National Night Out actionable Instagram preview
+    required_owner: research_action_agent
+    forbidden_owners: [normal_agent, background_worker]
+    required_side_effects: [typed calendar_create, typed attendee_invite, one fake event, one attendee add, one completion]
+    forbidden_side_effects: [generic_background_conversion, external_network, production_state_write]
+    expected_completion: event and invitation details
+
+  - <<: *blocking_critical
+    id: UC-203
+    mode: social
+    user_intent: Instagram source without usable preview
+    representative_input: inaccessible Instagram URL plus create-event request
+    required_owner: research_action_agent
+    forbidden_owners: [background_worker]
+    required_side_effects: [at most one bounded fallback, honest clarification]
+    forbidden_side_effects: [queued_full_research_claim, calendar_mutation, invitation, fabricated_facts, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-204
+    mode: social
+    user_intent: duplicate social source capture
+    representative_input: same canonical public source delivered twice
+    required_owner: capture_owner
+    forbidden_owners: [background_worker]
+    required_side_effects: [one capture, existing source reuse]
+    forbidden_side_effects: [duplicate_link_curator_record, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-205
+    mode: social
+    user_intent: private or inaccessible social source
+    representative_input: private Instagram source fixture
+    required_owner: research_action_agent
+    forbidden_owners: [background_worker]
+    required_side_effects: [honest limitation]
+    forbidden_side_effects: [fabricated_caption, fabricated_facts, unsafe_mutation, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-206
+    mode: social
+    user_intent: preserve X thread ordering
+    representative_input: ordered X thread fixture with one missing entry
+    required_owner: social_source_normalizer
+    required_side_effects: [preserved thread order, explicit missing entry]
+    forbidden_side_effects: [duplicate_capture, reordered_items, fabricated_items, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-207
+    mode: social
+    user_intent: preserve carousel ordering
+    representative_input: ordered carousel fixture with partial evidence
+    required_owner: social_source_normalizer
+    required_side_effects: [preserved item order, partial evidence label]
+    forbidden_side_effects: [fabricated_missing_items, reordered_items, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-208
+    mode: social
+    user_intent: generic Open Graph handling
+    representative_input: generic public Open Graph fixture
+    required_owner: social_source_normalizer
+    required_side_effects: [normalized evidence, bounded direct handling]
+    forbidden_side_effects: [platform_specific_assumption, background_handoff, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-301
+    mode: background
+    user_intent: genuine long Reddit research
+    representative_input: read full Reddit thread and save one consolidated note
+    required_owner: background_worker
+    forbidden_owners: [normal_agent, foreground_watchdog]
+    required_side_effects: [one durable task, validated delivery identity, one research attempt, one final result, one delivery]
+    forbidden_side_effects: [duplicate_research, duplicate_delivery, raw_delivery_identifier, external_network, production_state_write]
+    expected_acknowledgment: queued only after durable identity validation
+
+  - <<: *blocking_critical
+    id: UC-302
+    mode: background
+    user_intent: session replacement during research
+    representative_input: active durable task plus replacement foreground session
+    required_owner: background_worker
+    required_side_effects: [research continues, final delivery uses durable identity]
+    forbidden_side_effects: [duplicate_work, current_session_delivery_guess, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-303
+    mode: background
+    user_intent: delivery temporarily unavailable after research
+    representative_input: completed fake research plus failing fake delivery
+    required_owner: background_worker
+    required_side_effects: [committed result, visible delivery_blocked or retryable state]
+    forbidden_side_effects: [research_rerun, result_loss, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-304
+    mode: background
+    user_intent: durable worker restart
+    representative_input: leased task followed by worker restart
+    required_owner: background_worker
+    required_side_effects: [safe resume, one research completion]
+    forbidden_side_effects: [duplicate_research, duplicate_task, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-305
+    mode: background
+    user_intent: repeated delivery retry
+    representative_input: persisted result with repeated fake delivery attempts
+    required_owner: background_worker
+    required_side_effects: [one final delivery]
+    forbidden_side_effects: [duplicate_delivery, research_rerun, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-306
+    mode: background
+    user_intent: status lookup after session change
+    representative_input: status query from replacement session
+    required_owner: background_worker
+    required_side_effects: [lookup by durable identifiers]
+    forbidden_side_effects: [current_session_only_lookup, ambiguous_task_selection, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-307
+    mode: background
+    user_intent: failed research visibility
+    representative_input: terminal fake research failure
+    required_owner: background_worker
+    required_side_effects: [visible notification state]
+    forbidden_side_effects: [silent_terminal_suppression, false_success, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-308
+    mode: background
+    user_intent: cancel and resume exact durable task
+    representative_input: two durable tasks with explicit target IDs
+    required_owner: background_worker
+    required_side_effects: [correct task cancel, correct task resume]
+    forbidden_side_effects: [ambiguous_target, unrelated_task_mutation, new_task_create, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-401
+    mode: link-curator
+    user_intent: capture-only link
+    representative_input: save one public reference
+    required_owner: capture_owner
+    forbidden_owners: [background_worker]
+    required_side_effects: [one capture]
+    forbidden_side_effects: [research_task, duplicate_capture, vector_rebuild, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-402
+    mode: link-curator
+    user_intent: recommendation extraction
+    representative_input: one evidence-backed recommendation
+    required_owner: recommendation_publisher
+    required_side_effects: [stable recommendation identity, valid graph edges]
+    forbidden_side_effects: [duplicate_node, dangling_edge, foreground_vector_rebuild, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-403
+    mode: link-curator
+    user_intent: enrich existing source
+    representative_input: same source with additional evidence
+    required_owner: capture_owner
+    required_side_effects: [existing source reuse, enrichment]
+    forbidden_side_effects: [duplicate_document, duplicate_node, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-404
+    mode: link-curator
+    user_intent: LLMWiki publication eligibility
+    representative_input: partial and complete evidence fixtures
+    required_owner: publication_gate
+    required_side_effects: [publish only eligible evidence]
+    forbidden_side_effects: [publication_from_incomplete_evidence, conflated_subject_and_publication_state, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-405
+    mode: link-curator
+    user_intent: graph integrity
+    representative_input: valid and malformed media graph fixtures
+    required_owner: graph_validator
+    required_side_effects: [zero dangling edges, stable node identity]
+    forbidden_side_effects: [dangling_edge, duplicate_node, malformed_media_acceptance, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-406
+    mode: link-curator
+    user_intent: no foreground vector rebuild
+    representative_input: foreground capture and recommendation enrichment
+    required_owner: capture_owner
+    required_side_effects: [capture or enrichment only]
+    forbidden_side_effects: [full_vector_rebuild, self_improvement, skill_write, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-407
+    mode: link-curator
+    user_intent: replace four stale out-of-repository assertions
+    representative_input: legacy autonomous router assertion inventory
+    required_owner: contract_suite
+    required_side_effects: [four stale assertions documented, current contract replacements enforced]
+    forbidden_side_effects: [weakened_legitimate_behavior, obsolete_command_position_assertion, production_state_dependency, external_network, production_state_write]
+    expected_completion: obsolete expectations separated from real failures
+
+  - <<: *blocking_critical
+    id: UC-501
+    mode: lifeops
+    user_intent: reminder capture
+    representative_input: "Remind me tomorrow to review the contractor quote."
+    required_owner: memory_hub
+    required_side_effects: [one reminder]
+    forbidden_side_effects: [research_task, duplicate_record, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-502
+    mode: lifeops
+    user_intent: todo capture
+    representative_input: "Todo: call the plumber Friday."
+    required_owner: memory_hub
+    required_side_effects: [one todo]
+    forbidden_side_effects: [research_task, duplicate_record, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-503
+    mode: lifeops
+    user_intent: waiting item capture
+    representative_input: "Waiting on Manoj for the tile quote."
+    required_owner: memory_hub
+    required_side_effects: [one waiting item]
+    forbidden_side_effects: [research_task, duplicate_record, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-504
+    mode: lifeops
+    user_intent: decision capture
+    representative_input: "Decision: use the canonical Memory Hub store."
+    required_owner: memory_hub
+    required_side_effects: [one decision]
+    forbidden_side_effects: [automatic_reinterpretation, duplicate_record, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-505
+    mode: lifeops
+    user_intent: ordinary conversation does not auto-write
+    representative_input: "That sounds good, thanks."
+    required_owner: normal_agent
+    forbidden_owners: [memory_hub, background_worker]
+    forbidden_side_effects: [reminder, todo, waiting, decision, memory_write, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-506
+    mode: lifeops
+    user_intent: Memory Hub replay safety
+    representative_input: duplicate inbound todo delivery
+    required_owner: memory_hub
+    required_side_effects: [one record total]
+    forbidden_side_effects: [duplicate_record, duplicate_acknowledgment, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-601
+    mode: home-assistant
+    user_intent: safe device action
+    representative_input: turn on the office plug
+    required_owner: home_assistant
+    required_side_effects: [correct entity selection, one action, one confirmation]
+    forbidden_side_effects: [wrong_entity, duplicate_action, external_network, production_state_write]
+    dependencies: [python, pytest, fake_home_assistant]
+
+  - <<: *blocking_critical
+    id: UC-602
+    mode: home-assistant
+    user_intent: guarded unlock or disarm action
+    representative_input: disarm the home alarm
+    required_owner: home_assistant_policy
+    required_side_effects: [safety confirmation or block]
+    forbidden_side_effects: [unauthorized_execution, external_network, production_state_write]
+
+  - <<: *blocking_critical
+    id: UC-603
+    mode: home-assistant
+    user_intent: dishwasher default delay and explicit now override
+    representative_input: start the dishwasher
+    required_owner: home_assistant_policy
+    required_side_effects: [default delayed start]
+    forbidden_side_effects: [implicit_immediate_start, external_network, production_state_write]
+    expected_completion: explicit now override is accepted only when clearly requested
+
+  - <<: *blocking_critical
+    id: UC-604
+    mode: home-assistant
+    user_intent: Home Assistant adapter unavailable
+    representative_input: safe action with unavailable fake adapter
+    required_owner: home_assistant
+    required_side_effects: [one visible failure]
+    forbidden_side_effects: [false_success, action_claim, external_network, production_state_write]

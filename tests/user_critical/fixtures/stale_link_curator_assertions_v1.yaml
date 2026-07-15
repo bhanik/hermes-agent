@@ -1,0 +1,18 @@
+schema_version: hermes.stale-assertions.v1
+assertions:
+  - legacy_test: test_plain_url_routes_to_link_curator_mock
+    stale_expectation: bare capture-only URL sets normal_agent_should_continue to false
+    why_stale: centralized finalization now permits the ordinary response path while capture ownership remains singular
+    replacement_contract: capture occurs once and no duplicate capture or research task is created
+  - legacy_test: test_bare_domain_google_routes_quietly
+    stale_expectation: canonical URL is the final positional command argument
+    why_stale: the capture command gained explicit metadata flags and positional layout is not a behavior contract
+    replacement_contract: action payload retains canonical https://google.com identity independent of argument order
+  - legacy_test: test_bare_domain_www_routes_quietly
+    stale_expectation: canonical www URL is the final positional command argument
+    why_stale: the capture command gained explicit metadata flags and positional layout is not a behavior contract
+    replacement_contract: action payload retains canonical https://www.google.com identity independent of argument order
+  - legacy_test: test_bare_domain_path_routes_quietly
+    stale_expectation: canonical path URL is the final positional command argument
+    why_stale: the capture command gained explicit metadata flags and positional layout is not a behavior contract
+    replacement_contract: action payload retains the canonical path identity independent of argument order
