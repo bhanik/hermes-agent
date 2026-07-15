@@ -28,6 +28,7 @@ from gateway.social_work_orchestrator import (
     FOREGROUND_BOUNDED,
     FOREGROUND_MAX_ELAPSED_SECONDS,
     FOREGROUND_SIMPLE,
+    SOCIAL_CORRELATION_SCHEMA_VERSION,
     SocialResearchTaskStore,
     classify_social_work,
 )
@@ -291,6 +292,21 @@ def test_durable_queue_uses_same_canonical_sanitizer(tmp_path):
     )
     row, created = store.enqueue(
         session_id="fixture-session",
+        delivery_identity={
+            "correlation_schema_version": SOCIAL_CORRELATION_SCHEMA_VERSION,
+            "platform": "test",
+            "adapter_name": "test",
+            "canonical_persisted_session_id": "fixture-session",
+            "delivery_chat_key": "chat:" + "b" * 48,
+            "source_event_id": "fixture-source",
+            "source_fingerprint": "url:fixture00000002",
+            "canonical_source_id": unsafe,
+            "delivery_route": "test:chat:" + "b" * 48,
+            "delivery_channel": "test",
+            "reply_metadata": {},
+            "created_at": 1.0,
+            "validated_at": 1.0,
+        },
         instruction=f"Research the complete collection at {unsafe}",
         source_event_id="fixture-source",
         dispatch_event_id="fixture-dispatch",

@@ -28,6 +28,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import dataclasses
+import hashlib
 import inspect
 import ipaddress
 import json
@@ -9501,6 +9502,264 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             self._social_research_task_store = store
         return store
 
+    async def _validated_social_delivery_identity(
+        self,
+        source: SessionSource,
+        social: Dict[str, Any],
+        *,
+        canonical_session_id: str = "",
+    ) -> tuple[Optional[Dict[str, Any]], Optional[SessionSource], str]:
+        """Prove one canonical persisted route without copying private routing data."""
+        from gateway.social_work_orchestrator import (
+            SOCIAL_CORRELATION_SCHEMA_VERSION,
+            canonical_source_fingerprint,
+            durable_chat_key,
+        )
+
+        if self._session_db is None:
+            return None, None, "canonical session database unavailable"
+        platform = str(getattr(source.platform, "value", source.platform) or "").casefold()
+        session_id = str(canonical_session_id or "")
+        if not session_id:
+            try:
+                session_id = str(
+                    await self._session_db.find_session_by_origin(
+                        platform=platform,
+                        chat_id=str(source.chat_id or ""),
+                        thread_id=(str(source.thread_id) if source.thread_id is not None else None),
+                        user_id=(str(source.user_id) if source.user_id else None),
+                    )
+                    or ""
+                )
+            except Exception:
+                logger.warning("social_work canonical session lookup failed", exc_info=True)
+                return None, None, "canonical session lookup failed"
+        if not session_id:
+            return None, None, "canonical persisted session not found"
+        try:
+            row = await self._session_db.get_session(session_id)
+        except Exception:
+            logger.warning("social_work canonical session read failed", exc_info=True)
+            return None, None, "canonical persisted session could not be read"
+        if not row or not row.get("origin_json"):
+            return None, None, "canonical persisted destination missing"
+        try:
+            resolved = SessionSource.from_dict(json.loads(row["origin_json"]))
+        except Exception:
+            return None, None, "canonical persisted destination unreadable"
+        same_destination = (
+            str(getattr(resolved.platform, "value", resolved.platform)).casefold() == platform
+            and str(resolved.chat_id or "") == str(source.chat_id or "")
+            and str(resolved.thread_id or "") == str(source.thread_id or "")
+            and (
+                not source.user_id
+                or not resolved.user_id
+                or str(resolved.user_id) == str(source.user_id)
+            )
+        )
+        if not same_destination:
+            return None, None, "reverse destination lookup did not match the request"
+        adapter = self._adapter_for_source(resolved)
+        if adapter is None:
+            return None, None, "delivery adapter unavailable"
+        adapter_name = re.sub(
+            r"[^a-z0-9_-]", "",
+            str(getattr(adapter, "name", "") or platform).casefold(),
+        )[:80]
+        chat_key = durable_chat_key(
+            platform=resolved.platform,
+            chat_id=resolved.chat_id,
+            thread_id=resolved.thread_id,
+            scope_id=getattr(resolved, "scope_id", None),
+        )
+        canonical_url = str(social.get("canonical_url") or "")
+        identity = {
+            "correlation_schema_version": SOCIAL_CORRELATION_SCHEMA_VERSION,
+            "platform": platform,
+            "adapter_name": adapter_name or platform,
+            "canonical_persisted_session_id": session_id,
+            "delivery_chat_key": chat_key,
+            "source_event_id": str(social.get("source_event_id") or ""),
+            "source_fingerprint": str(
+                social.get("source_fingerprint")
+                or canonical_source_fingerprint(canonical_url)
+            ),
+            "canonical_source_id": str(social.get("canonical_source_id") or ""),
+            "delivery_route": f"{platform}:{chat_key}",
+            "delivery_channel": adapter_name or platform,
+            "reply_metadata": {
+                "threaded": bool(resolved.thread_id),
+                "reply_expected": bool(getattr(source, "message_id", None)),
+            },
+            "response_owner": "background_worker",
+            "created_at": time.time(),
+            "validated_at": time.time(),
+        }
+        return identity, resolved, ""
+
+    @staticmethod
+    def _same_social_destination(left: SessionSource, right: SessionSource) -> bool:
+        return (
+            str(getattr(left.platform, "value", left.platform)).casefold()
+            == str(getattr(right.platform, "value", right.platform)).casefold()
+            and str(left.chat_id or "") == str(right.chat_id or "")
+            and str(left.thread_id or "") == str(right.thread_id or "")
+            and (
+                not left.user_id
+                or not right.user_id
+                or str(left.user_id) == str(right.user_id)
+            )
+        )
+
+    async def _repair_matching_legacy_social_tasks(
+        self, source: SessionSource
+    ) -> int:
+        """Repair only legacy rows whose receipt window proves this one route."""
+        if self._session_db is None:
+            return 0
+        store = self._get_social_research_task_store()
+        platform = str(getattr(source.platform, "value", source.platform) or "").casefold()
+        repaired = 0
+        for task in await asyncio.to_thread(store.legacy_candidates, platform):
+            try:
+                candidate = await self._session_db.find_unique_gateway_session_near(
+                    platform=platform,
+                    timestamp=float(task.get("created_at") or 0),
+                    window_seconds=600.0,
+                )
+                if not candidate or not candidate.get("origin_json"):
+                    continue
+                persisted_source = SessionSource.from_dict(
+                    json.loads(candidate["origin_json"])
+                )
+                if not self._same_social_destination(source, persisted_source):
+                    continue
+                identity, _, error = await self._validated_social_delivery_identity(
+                    persisted_source,
+                    {
+                        "source_event_id": task.get("source_event_id"),
+                        "source_fingerprint": task.get("source_fingerprint"),
+                        "canonical_source_id": task.get("canonical_source_id"),
+                        "canonical_url": task.get("canonical_url"),
+                    },
+                    canonical_session_id=str(candidate["id"]),
+                )
+                if error or identity is None:
+                    continue
+                updated = await asyncio.to_thread(
+                    store.repair_correlation,
+                    str(task["task_id"]),
+                    identity,
+                    evidence="unique platform/receipt-window persisted destination",
+                )
+                repaired += int(updated is not None)
+            except Exception:
+                logger.warning(
+                    "social_work legacy correlation repair failed safely task=%s",
+                    str(task.get("task_id") or "")[:48],
+                    exc_info=True,
+                )
+        return repaired
+
+    async def _handle_durable_social_control(
+        self, event: MessageEvent, source: SessionSource
+    ) -> tuple[bool, Optional[str]]:
+        """Resolve status/cancel/resume from durable chat/source correlation."""
+        from gateway.social_work_orchestrator import (
+            canonical_source_fingerprint,
+            durable_chat_key,
+            is_cancel_request,
+            is_resume_request,
+            is_status_request,
+        )
+
+        text = str(getattr(event, "text", "") or "")
+        wants_cancel = is_cancel_request(text)
+        wants_resume = is_resume_request(text)
+        wants_status = is_status_request(text)
+        if not (wants_cancel or wants_resume or wants_status):
+            return False, None
+        store = self._get_social_research_task_store()
+        task_match = re.search(r"\bsocial_[0-9a-f]{32}\b", text, re.I)
+        urls = re.findall(r"https?://[^\s)\]>\"']+", text)
+        social = dict((getattr(event, "metadata", None) or {}).get("_social_work_context") or {})
+        canonical_url = urls[0] if urls else str(social.get("canonical_url") or "")
+        task_id = task_match.group(0) if task_match else ""
+        source_event_id = str(social.get("source_event_id") or "")
+        source_fingerprint = str(
+            social.get("source_fingerprint")
+            or canonical_source_fingerprint(canonical_url)
+        )
+        canonical_source_id = str(social.get("canonical_source_id") or "")
+        if task_id:
+            lookup = {"task_id": task_id}
+        elif source_event_id or source_fingerprint or canonical_source_id:
+            lookup = {
+                "source_event_id": source_event_id,
+                "source_fingerprint": source_fingerprint,
+                "canonical_source_id": canonical_source_id,
+            }
+        else:
+            chat_key = durable_chat_key(
+                platform=source.platform,
+                chat_id=source.chat_id,
+                thread_id=source.thread_id,
+                scope_id=getattr(source, "scope_id", None),
+            )
+            lookup = {"delivery_chat_key": chat_key}
+        matches = await asyncio.to_thread(store.recent_for_identity, **lookup)
+        if not matches and not task_id:
+            await self._repair_matching_legacy_social_tasks(source)
+            matches = await asyncio.to_thread(store.recent_for_identity, **lookup)
+        if not matches:
+            return True, "I couldn’t find a durable social research task matching this request."
+        if len(matches) > 1:
+            choices = ", ".join(
+                f"{str(row.get('task_id') or '')[:15]}… ({str(row.get('source_fingerprint') or 'source unknown')})"
+                for row in matches[:3]
+            )
+            return True, f"I found multiple matching research tasks: {choices}. Which task ID should I use?"
+        task = matches[0]
+        task_id = str(task.get("task_id") or "")
+        if wants_cancel:
+            cancelled = await asyncio.to_thread(store.cancel_task, task_id)
+            if cancelled is None:
+                return True, "That task is already delivered, cancelled, or no longer cancellable."
+            return True, (
+                "I cancelled the queued research task. Its durable captured "
+                "source and any verified results were preserved."
+            )
+        if wants_resume:
+            if not str(task.get("correlation_schema_version") or ""):
+                await self._repair_matching_legacy_social_tasks(source)
+                task = await asyncio.to_thread(store.get, task_id) or task
+            if not str(task.get("correlation_schema_version") or ""):
+                return True, (
+                    "I found the task, but its delivery destination cannot be proven uniquely. "
+                    "It remains delivery-blocked pending destination confirmation."
+                )
+            resumed = await asyncio.to_thread(
+                store.resume_task, task_id, reason="durable control resume"
+            )
+            if resumed is None:
+                return True, "That task is already delivered, cancelled, or cannot be resumed."
+            return True, f"I resumed the existing task {task_id}; no new source capture or task was created."
+        research_state = str(task.get("research_state") or task.get("status") or "unknown")
+        delivery_phase = str(task.get("delivery_phase") or task.get("delivery_state") or "unknown")
+        if str(task.get("delivery_state") or "") == "delivered":
+            summary = "The research task is complete and its final result was delivered."
+        elif delivery_phase == "blocked" or str(task.get("delivery_state") or "") == "suppressed":
+            summary = "The task is delivery-blocked; its durable result or failure state remains preserved and visible."
+        elif research_state in {"succeeded", "checkpointed"}:
+            summary = f"Research is {research_state}; final delivery is {delivery_phase}."
+        elif research_state == "failed" or str(task.get("status") or "") == "failed":
+            summary = f"Research failed; failure notification is {str(task.get('notification_state') or 'pending')}."
+        else:
+            summary = f"The research task is {research_state}; delivery is {delivery_phase}."
+        if re.search(r"\bpartial results?\b", text, re.I) and str(task.get("result_text") or "").strip():
+            summary += "\n\n" + str(task["result_text"])[:4000]
+        return True, f"Task {task_id}: {summary}"
+
     @staticmethod
     def _social_background_acknowledgement(
         classification: Any, capture_status: str = ""
@@ -9553,6 +9812,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         ``None`` means normal dispatch should continue.  A string is the sole
         immediate user-visible response owned by the durable background stage.
         """
+        control_handled, control_response = await self._handle_durable_social_control(
+            event, source
+        )
+        if control_handled:
+            return control_response
         metadata = dict(getattr(event, "metadata", None) or {})
         social = metadata.get("_social_work_context")
         if not isinstance(social, dict):
@@ -9566,7 +9830,6 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             FOREGROUND_BOUNDED,
             FOREGROUND_SIMPLE,
             classify_social_work,
-            is_cancel_request,
             is_task_continuation,
         )
 
@@ -9575,24 +9838,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # only this opaque session id; delivery routing remains in the existing
         # protected session database rather than duplicating a chat/JID.
         session_entry = await self.async_session_store.get_or_create_session(source)
-        session_id = str(session_entry.session_id)
+        request_session_id = str(session_entry.session_id)
         store = self._get_social_research_task_store()
         text = str(getattr(event, "text", "") or "")
-
-        if is_cancel_request(text):
-            cancelled = await asyncio.to_thread(store.cancel_active, session_id)
-            if cancelled is not None:
-                logger.info(
-                    "social_work cancelled task=%s owner=background_worker",
-                    str(cancelled.get("task_id") or "")[:48],
-                )
-                return (
-                    "I cancelled the queued research task. The captured source "
-                    "and any verified partial notes were preserved."
-                )
-            return None
-
-        active = await asyncio.to_thread(store.active_for_session, session_id)
+        from gateway.social_work_orchestrator import durable_chat_key
+        chat_key = durable_chat_key(
+            platform=source.platform,
+            chat_id=source.chat_id,
+            thread_id=source.thread_id,
+            scope_id=getattr(source, "scope_id", None),
+        )
+        active = await asyncio.to_thread(
+            store.active_for_chat, chat_key
+        )
         active_source = str((active or {}).get("canonical_source_id") or "")
         inbound_source = str(social.get("canonical_source_id") or "")
         active_source_event = str((active or {}).get("source_event_id") or "")
@@ -9664,37 +9922,103 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if classification.classification != BACKGROUND_REQUIRED:
             return None
 
+        delivery_identity, resolved_source, identity_error = (
+            await self._validated_social_delivery_identity(source, social)
+        )
+        if identity_error or delivery_identity is None or resolved_source is None:
+            logger.warning(
+                "social_work enqueue_validation_failed reason=%s transient_session=%s",
+                identity_error,
+                hashlib.sha256(request_session_id.encode("utf-8", "replace")).hexdigest()[:12],
+            )
+            return (
+                "The source capture was preserved, but I couldn’t safely queue the "
+                "research task because its durable delivery destination could not "
+                "be verified. No background job was created."
+            )
+        session_id = str(delivery_identity["canonical_persisted_session_id"])
+        if request_session_id != session_id:
+            logger.info(
+                "social_work rejected transient session identity; using canonical persisted session"
+            )
+
+        if str(social.get("capture_status") or "").casefold() not in {
+            "created", "existing", "enriched", "already_captured", "captured"
+        }:
+            return (
+                "I couldn’t safely queue the research task because the source "
+                "capture was not durably committed. I did not create a background job."
+            )
+
         canonical_source = str(social.get("canonical_source_id") or "")
         canonical_url = str(social.get("canonical_url") or "")
-        row, created = await asyncio.to_thread(
-            store.enqueue,
-            session_id=session_id,
-            instruction=text,
-            source_event_id=str(social.get("source_event_id") or ""),
-            dispatch_event_id=str(social.get("dispatch_event_id") or ""),
-            canonical_source_id=canonical_source,
-            source_type=str(social.get("source_type") or ""),
-            canonical_url=canonical_url,
-            requested_actions=social.get("requested_actions") or (),
-            constraints=social.get("prior_task_constraints") or (),
-            expected_item_scope=",".join(classification.reasons),
-            capture_status=str(social.get("capture_status") or ""),
-            public_evidence_state=str(social.get("public_fetch_status") or ""),
-            pending_task_id=str(social.get("pending_task_id") or ""),
-        )
+        row: Dict[str, Any] = {}
+        created = False
+        try:
+            row, created = await asyncio.to_thread(
+                store.enqueue,
+                session_id=session_id,
+                delivery_identity=delivery_identity,
+                instruction=text,
+                source_event_id=str(social.get("source_event_id") or ""),
+                dispatch_event_id=str(social.get("dispatch_event_id") or ""),
+                canonical_source_id=canonical_source,
+                source_type=str(social.get("source_type") or ""),
+                canonical_url=canonical_url,
+                requested_actions=social.get("requested_actions") or (),
+                constraints=social.get("prior_task_constraints") or (),
+                expected_item_scope=",".join(classification.reasons),
+                capture_status=str(social.get("capture_status") or ""),
+                public_evidence_state=str(social.get("public_fetch_status") or ""),
+                pending_task_id=str(social.get("pending_task_id") or ""),
+            )
+            if not created:
+                metadata["_social_response_owner"] = "background_worker"
+                metadata["_social_durable_task_id"] = str(row.get("task_id") or "")
+                try:
+                    event.metadata = metadata
+                except Exception:
+                    pass
+                logger.info(
+                    "social_work predispatch_replay_suppressed task=%s "
+                    "normal_agent_dispatch=0 visible_response=0",
+                    str(row.get("task_id") or "")[:48],
+                )
+                return ""
+            valid, validation_error = await asyncio.to_thread(
+                store.validate_queued_task, str(row.get("task_id") or "")
+            )
+            reverse_source = await self._source_for_durable_social_task(row)
+            reverse_adapter = (
+                self._adapter_for_source(reverse_source)
+                if reverse_source is not None else None
+            )
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            logger.warning("social_work durable enqueue failed safely", exc_info=True)
+            valid, validation_error = False, "durable enqueue transaction failed"
+            reverse_source = None
+            reverse_adapter = None
+        if not valid or reverse_source is None or reverse_adapter is None:
+            if created:
+                await asyncio.to_thread(
+                    store.discard_unacknowledged, str(row.get("task_id") or "")
+                )
+            logger.error(
+                "social_work postcommit_validation_failed task=%s reason=%s",
+                str(row.get("task_id") or "")[:48],
+                validation_error or "reverse lookup failed",
+            )
+            return (
+                "The source capture was preserved, but I couldn’t safely queue the "
+                "research task because durable worker routing validation failed. "
+                "No background job was created."
+            )
         metadata["_social_response_owner"] = "background_worker"
         metadata["_social_durable_task_id"] = str(row.get("task_id") or "")
         try:
             event.metadata = metadata
         except Exception:
             pass
-        if not created:
-            logger.info(
-                "social_work predispatch_replay_suppressed task=%s "
-                "normal_agent_dispatch=0 visible_response=0",
-                str(row.get("task_id") or "")[:48],
-            )
-            return ""
         logger.info(
             "social_work predispatch_handoff classification=%s task=%s created=%s "
             "normal_agent_dispatch=0 owner=background_worker estimated_tools=%d "
@@ -14613,8 +14937,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """Resolve delivery routing from the existing protected session row."""
         if self._session_db is None:
             return None
+        from gateway.social_work_orchestrator import (
+            SOCIAL_CORRELATION_SCHEMA_VERSION,
+            durable_chat_key,
+        )
+        if str(task.get("correlation_schema_version") or "") != SOCIAL_CORRELATION_SCHEMA_VERSION:
+            return None
+        session_id = str(
+            task.get("canonical_persisted_session_id")
+            or task.get("session_id")
+            or ""
+        )
         try:
-            row = await self._session_db.get_session(str(task.get("session_id") or ""))
+            row = await self._session_db.get_session(session_id)
         except Exception:
             logger.debug("durable social task session lookup failed", exc_info=True)
             return None
@@ -14627,13 +14962,39 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             from gateway.session import SessionSource
 
             data = json.loads(origin_json)
-            return SessionSource.from_dict(data)
+            source = SessionSource.from_dict(data)
+            expected_key = str(task.get("delivery_chat_key") or "")
+            actual_key = durable_chat_key(
+                platform=source.platform,
+                chat_id=source.chat_id,
+                thread_id=source.thread_id,
+                scope_id=getattr(source, "scope_id", None),
+            )
+            if not expected_key or actual_key != expected_key:
+                return None
+            if str(getattr(source.platform, "value", source.platform)).casefold() != str(
+                task.get("delivery_platform") or ""
+            ).casefold():
+                return None
+            return source
         except Exception:
             logger.warning(
                 "durable social task has unreadable session origin; task retained",
                 exc_info=True,
             )
             return None
+
+    @staticmethod
+    def _execution_source_for_durable_social_task(
+        task: Dict[str, Any]
+    ) -> "SessionSource":
+        """Return an internal execution identity independent of final delivery."""
+        return SessionSource(
+            platform=Platform.LOCAL,
+            chat_id=f"durable-social:{str(task.get('task_id') or '')[:64]}",
+            user_id="durable-social-worker",
+            chat_type="dm",
+        )
 
     @staticmethod
     def _durable_social_worker_prompt(task: Dict[str, Any]) -> str:
@@ -14686,6 +15047,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         response: str,
         *,
         partial: bool,
+        failed: bool = False,
     ) -> bool:
         """Reconcile the existing Autonomous Intake pending row once."""
         source_event_id = str(task.get("source_event_id") or "")[:256]
@@ -14695,7 +15057,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         update = {
             "source_event_id": source_event_id,
             "dispatch_event_id": dispatch_event_id,
-            "outcome": "awaiting_evidence" if partial else "resolved",
+            "outcome": "failed" if failed else "awaiting_evidence" if partial else "resolved",
             "result_text": str(response or "")[:4000],
         }
         try:
@@ -14730,20 +15092,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     ) -> None:
         store = self._get_social_research_task_store()
         task_id = str(task.get("task_id") or "")
-        source = await self._source_for_durable_social_task(task)
-        if source is None:
-            await asyncio.to_thread(
-                store.retry_or_fail,
-                task_id,
-                worker_id,
-                "delivery session unavailable",
-            )
-            return
+        source = self._execution_source_for_durable_social_task(task)
 
         prompt = self._durable_social_worker_prompt(task)
         try:
-            prior_history = await self.async_session_store.load_transcript(
-                str(task.get("session_id") or "")
+            transcript_session_id = str(
+                task.get("canonical_persisted_session_id")
+                or task.get("session_id")
+                or ""
+            )
+            prior_history = (
+                await self.async_session_store.load_transcript(transcript_session_id)
+                if transcript_session_id else []
             )
         except Exception:
             prior_history = []
@@ -14820,7 +15180,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     async def _deliver_durable_social_result(self, task_id: str) -> None:
         """Claim and deliver one terminal result, retrying explicit rejections."""
         store = self._get_social_research_task_store()
-        delivery = await asyncio.to_thread(store.claim_delivery, task_id)
+        candidate = await asyncio.to_thread(store.get, task_id)
+        if candidate is None:
+            return
+        if str(candidate.get("status") or "") == "failed":
+            delivery = await asyncio.to_thread(
+                store.claim_failure_notification, task_id
+            )
+        else:
+            delivery = await asyncio.to_thread(store.claim_delivery, task_id)
         if delivery is None:
             return
         source = await self._source_for_durable_social_task(delivery)
@@ -14906,7 +15274,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             and str(reconciliation.get("dispatch_event_id") or "")
         )
         reconciled = await self._complete_durable_social_pending(
-            reconciliation, source, response, partial=partial
+            reconciliation,
+            source,
+            response,
+            partial=partial,
+            failed=status == "failed",
         )
         expected_revision = int(
             reconciliation.get("reconciliation_claimed_revision") or 0
@@ -14924,7 +15296,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 task_id,
                 expected_revision=expected_revision,
             )
-        if reconciled and not partial:
+        if reconciled and status == "completed" and not partial:
             await asyncio.to_thread(store.compact_delivered, task_id)
         logger.info(
             "social_work final_delivery task=%s state=%s count=1",
@@ -14948,9 +15320,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
             return
         partial = str(task.get("status") or "") == "partial"
+        failed = str(task.get("status") or "") == "failed"
         response = str(task.get("result_text") or "")
         reconciled = await self._complete_durable_social_pending(
-            task, source, response, partial=partial
+            task, source, response, partial=partial, failed=failed
         )
         if not reconciled:
             await asyncio.to_thread(
@@ -14969,7 +15342,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             expected_revision=expected_revision,
             required=required,
         )
-        if not partial:
+        if not partial and not failed:
             await asyncio.to_thread(store.compact_delivered, task_id)
         logger.info("social_work pending reconciliation completed task=%s", task_id[:48])
 
@@ -14978,7 +15351,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         store: Any, worker_id: str, phase: int, now: float
     ) -> tuple[str, Optional[Dict[str, Any]], int]:
         """Fairly choose delivery, reconciliation, or new execution work."""
-        delivery = store.next_pending_delivery(now=now)
+        delivery = (
+            store.next_pending_delivery(now=now)
+            or store.next_pending_notification(now=now)
+        )
         reconciliation = store.claim_reconciliation(now=now)
         orders = (
             ("delivery", "reconciliation", "task"),
@@ -15008,12 +15384,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 store = self._get_social_research_task_store()
                 now = time.time()
                 if now - last_compaction >= 3600.0:
+                    stale_claims = await asyncio.to_thread(
+                        store.recover_stale_delivery_claims, now=now
+                    )
                     compacted = await asyncio.to_thread(
                         store.expire_and_compact, now=now
                     )
                     last_compaction = now
-                    if compacted.get("expired") or compacted.get("compacted"):
-                        logger.info("social_work retention=%s", compacted)
+                    if stale_claims or compacted.get("expired") or compacted.get("compacted"):
+                        logger.info(
+                            "social_work retention=%s stale_delivery_claims=%s",
+                            compacted,
+                            stale_claims,
+                        )
                 action, item, scheduler_phase = await asyncio.to_thread(
                     self._claim_social_worker_action,
                     store,
@@ -15071,7 +15454,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         media_types = media_types or []
 
         adapter = self._adapter_for_source(source)
-        if not adapter:
+        if not adapter and deliver:
             logger.warning("No adapter for platform %s in background task %s", source.platform, task_id)
             return {"final_response": "", "error": "delivery adapter unavailable"}
 

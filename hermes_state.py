@@ -2048,6 +2048,55 @@ class SessionDB:
                 return None
         return str(rows[0]["id"])
 
+    def find_unique_gateway_session_near(
+        self,
+        *,
+        platform: str,
+        timestamp: float,
+        window_seconds: float = 600.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Return one uniquely attributable persisted gateway destination.
+
+        Multiple session rows are allowed when they all describe the same
+        platform/chat/thread/user destination (for example after a reset).  A
+        window containing more than one distinct destination is ambiguous and
+        returns ``None``; callers must never guess across chats.
+        """
+        if not platform:
+            return None
+        center = float(timestamp)
+        window = max(1.0, min(float(window_seconds), 86400.0))
+        with self._lock:
+            rows = [
+                dict(row)
+                for row in self._conn.execute(
+                    """
+                    SELECT id, source, session_key, chat_id, thread_id, user_id,
+                           origin_json, started_at, ended_at
+                    FROM sessions
+                    WHERE LOWER(source)=LOWER(?)
+                      AND session_key IS NOT NULL
+                      AND origin_json IS NOT NULL
+                      AND started_at BETWEEN ? AND ?
+                    ORDER BY ABS(started_at - ?) ASC, started_at DESC
+                    """,
+                    (platform, center - window, center + window, center),
+                ).fetchall()
+            ]
+        if not rows:
+            return None
+        destinations = {
+            (
+                str(row.get("chat_id") or ""),
+                str(row.get("thread_id") or ""),
+                str(row.get("user_id") or ""),
+            )
+            for row in rows
+        }
+        if len(destinations) != 1:
+            return None
+        return rows[0]
+
     def _backfill_gateway_metadata_from_sessions_json(
         self, cursor: sqlite3.Cursor
     ) -> None:

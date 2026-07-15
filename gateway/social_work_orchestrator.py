@@ -36,6 +36,7 @@ FOREGROUND_MAX_TOOL_OPERATIONS = 12
 FOREGROUND_MAX_NETWORK_OPERATIONS = 4
 FOREGROUND_MAX_ELAPSED_SECONDS = 20.0
 BACKGROUND_MAX_ITERATIONS = 40
+SOCIAL_CORRELATION_SCHEMA_VERSION = "social_delivery_v1"
 
 _URL_RE = re.compile(r"https?://[^\s)\]>\"']+", re.I)
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -73,7 +74,7 @@ _THREAD_RE = re.compile(
     r"\b(?:thread|conversation|reply\s+chain|message\s+chain)\b", re.I
 )
 _CANCEL_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:cancel|stop|abort)(?:\s+(?:this|the|my))?"
+    r"^\s*(?:please\s+)?(?:cancel|stop|abort)(?:\s+(?:this|the|my|it))?"
     r"(?:\s+(?:task|job|research|extraction))?[.!\s]*$",
     re.I,
 )
@@ -83,6 +84,16 @@ _CONTINUATION_RE = re.compile(
     r"continue\s+(?:that|the|this)|resume\s+(?:that|the|this)|"
     r"make\s+sure\s+(?:that|the|this)|don't\s+forget\s+(?:that|the|this)|"
     r"do\s+not\s+forget\s+(?:that|the|this))\b",
+    re.I,
+)
+_STATUS_RE = re.compile(
+    r"\b(?:is (?:the|my) report ready|what(?:'s| is) the status|"
+    r"show (?:me )?(?:the )?partial results?|task status)\b",
+    re.I,
+)
+_RESUME_RE = re.compile(
+    r"\b(?:resume|retry|continue)\b.{0,48}\b(?:task|job|research|report|reddit)\b|"
+    r"\b(?:task|job|research|report|reddit)\b.{0,48}\b(?:resume|retry|continue)\b",
     re.I,
 )
 
@@ -139,6 +150,110 @@ def is_cancel_request(text: Any) -> bool:
 
 def is_task_continuation(text: Any) -> bool:
     return bool(_CONTINUATION_RE.search(_bounded_text(text, 2_000)))
+
+
+def is_status_request(text: Any) -> bool:
+    return bool(_STATUS_RE.search(_bounded_text(text, 2_000)))
+
+
+def is_resume_request(text: Any) -> bool:
+    return bool(_RESUME_RE.search(_bounded_text(text, 2_000)))
+
+
+def durable_chat_key(
+    *, platform: Any, chat_id: Any, thread_id: Any = None, scope_id: Any = None
+) -> str:
+    """Return a restart-stable pseudonymous chat key without storing routing PII."""
+    material = _canonical_json(
+        {
+            "platform": str(getattr(platform, "value", platform) or "").casefold(),
+            "chat_id": str(chat_id or ""),
+            "thread_id": str(thread_id or ""),
+            "scope_id": str(scope_id or ""),
+        }
+    ).encode("utf-8", "replace")
+    domain_key = hashlib.sha256(b"hermes-durable-social-chat-v1").digest()
+    return "chat:" + hashlib.blake2b(
+        material, key=domain_key, digest_size=24
+    ).hexdigest()
+
+
+def canonical_source_fingerprint(canonical_url: Any) -> str:
+    safe = _safe_public_url(canonical_url)
+    if not safe:
+        return ""
+    return "url:" + hashlib.sha256(safe.encode("utf-8")).hexdigest()[:16]
+
+
+def _validated_delivery_identity(value: Any) -> dict[str, Any]:
+    """Validate the bounded persistence contract and reject raw delivery secrets."""
+    if not isinstance(value, dict):
+        raise ValueError("durable delivery identity is required")
+    version = str(value.get("correlation_schema_version") or "")
+    if version != SOCIAL_CORRELATION_SCHEMA_VERSION:
+        raise ValueError("unsupported durable delivery identity version")
+    platform = re.sub(r"[^a-z0-9_-]", "", str(value.get("platform") or "").casefold())[:40]
+    adapter = re.sub(r"[^a-z0-9_-]", "", str(value.get("adapter_name") or "").casefold())[:80]
+    session_id = str(value.get("canonical_persisted_session_id") or "").strip()[:160]
+    chat_key = str(value.get("delivery_chat_key") or "")
+    if not platform or not adapter or not session_id:
+        raise ValueError("incomplete durable delivery identity")
+    if (
+        "@" in session_id
+        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", session_id)
+        or re.fullmatch(r"\+?\d{7,15}", session_id)
+        or not re.fullmatch(r"chat:[0-9a-f]{48}", chat_key)
+    ):
+        raise ValueError("unsafe durable delivery identity")
+    route = str(value.get("delivery_route") or "")[:96]
+    channel = str(value.get("delivery_channel") or "")[:80]
+    if not re.fullmatch(r"[a-z0-9_-]+:chat:[0-9a-f]{16,48}", route):
+        raise ValueError("unsafe durable delivery route")
+    if channel and not re.fullmatch(r"[a-z0-9_-]{1,80}", channel):
+        raise ValueError("unsafe durable delivery channel")
+    reply = value.get("reply_metadata") or {}
+    if not isinstance(reply, dict) or set(reply) - {"threaded", "reply_expected"}:
+        raise ValueError("unsafe reply metadata")
+    source_event = _bounded_text(value.get("source_event_id"), 160)
+    source_fp = _bounded_text(value.get("source_fingerprint"), 96)
+    canonical_source = _bounded_text(value.get("canonical_source_id"), 256)
+    encoded = _canonical_json(
+        {
+            "platform": platform,
+            "adapter": adapter,
+            "session": session_id,
+            "chat_key": chat_key,
+            "route": route,
+            "channel": channel,
+            "source_event": source_event,
+            "source_fingerprint": source_fp,
+            "canonical_source": canonical_source,
+            "reply": reply,
+        }
+    )
+    if re.search(r"\d{5,}@(s\.whatsapp\.net|g\.us)", encoded, re.I):
+        raise ValueError("raw chat identifier rejected")
+    created_at = float(value.get("created_at") or time.time())
+    validated_at = float(value.get("validated_at") or time.time())
+    return {
+        "correlation_schema_version": version,
+        "platform": platform,
+        "adapter_name": adapter,
+        "canonical_persisted_session_id": session_id,
+        "delivery_chat_key": chat_key,
+        "source_event_id": source_event,
+        "source_fingerprint": source_fp,
+        "canonical_source_id": canonical_source,
+        "delivery_route": route,
+        "delivery_channel": channel,
+        "reply_metadata": {
+            "threaded": bool(reply.get("threaded")),
+            "reply_expected": bool(reply.get("reply_expected")),
+        },
+        "response_owner": "background_worker",
+        "created_at": created_at,
+        "validated_at": validated_at,
+    }
 
 
 def classify_social_work(
@@ -394,6 +509,28 @@ class SocialResearchTaskStore:
                     reconciliation_next_attempt_at REAL NOT NULL DEFAULT 0,
                     reconciliation_claimed_revision INTEGER,
                     reconciliation_lease_expires_at REAL,
+                    correlation_schema_version TEXT NOT NULL DEFAULT '',
+                    delivery_platform TEXT NOT NULL DEFAULT '',
+                    delivery_adapter_name TEXT NOT NULL DEFAULT '',
+                    delivery_chat_key TEXT NOT NULL DEFAULT '',
+                    canonical_persisted_session_id TEXT NOT NULL DEFAULT '',
+                    source_fingerprint TEXT NOT NULL DEFAULT '',
+                    delivery_route TEXT NOT NULL DEFAULT '',
+                    delivery_channel TEXT NOT NULL DEFAULT '',
+                    reply_metadata_json TEXT NOT NULL DEFAULT '{}',
+                    correlation_validated_at REAL,
+                    correlation_repaired_at REAL,
+                    correlation_audit_json TEXT NOT NULL DEFAULT '[]',
+                    research_attempt_count INTEGER NOT NULL DEFAULT 0,
+                    research_state TEXT NOT NULL DEFAULT 'queued',
+                    delivery_phase TEXT NOT NULL DEFAULT 'not_ready',
+                    notification_state TEXT NOT NULL DEFAULT 'not_required',
+                    notification_claimed_at REAL,
+                    notification_retry_count INTEGER NOT NULL DEFAULT 0,
+                    notification_last_error TEXT NOT NULL DEFAULT '',
+                    last_error_category TEXT NOT NULL DEFAULT '',
+                    recovery_count INTEGER NOT NULL DEFAULT 0,
+                    recovery_history_json TEXT NOT NULL DEFAULT '[]',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     completed_at REAL,
@@ -446,11 +583,53 @@ class SocialResearchTaskStore:
                     "ALTER TABLE social_research_tasks "
                     "ADD COLUMN reconciliation_lease_expires_at REAL"
                 )
+            additive_columns = {
+                "correlation_schema_version": "TEXT NOT NULL DEFAULT ''",
+                "delivery_platform": "TEXT NOT NULL DEFAULT ''",
+                "delivery_adapter_name": "TEXT NOT NULL DEFAULT ''",
+                "delivery_chat_key": "TEXT NOT NULL DEFAULT ''",
+                "canonical_persisted_session_id": "TEXT NOT NULL DEFAULT ''",
+                "source_fingerprint": "TEXT NOT NULL DEFAULT ''",
+                "delivery_route": "TEXT NOT NULL DEFAULT ''",
+                "delivery_channel": "TEXT NOT NULL DEFAULT ''",
+                "reply_metadata_json": "TEXT NOT NULL DEFAULT '{}'",
+                "correlation_validated_at": "REAL",
+                "correlation_repaired_at": "REAL",
+                "correlation_audit_json": "TEXT NOT NULL DEFAULT '[]'",
+                "research_attempt_count": "INTEGER NOT NULL DEFAULT 0",
+                "research_state": "TEXT NOT NULL DEFAULT 'queued'",
+                "delivery_phase": "TEXT NOT NULL DEFAULT 'not_ready'",
+                "notification_state": "TEXT NOT NULL DEFAULT 'not_required'",
+                "notification_claimed_at": "REAL",
+                "notification_retry_count": "INTEGER NOT NULL DEFAULT 0",
+                "notification_last_error": "TEXT NOT NULL DEFAULT ''",
+                "last_error_category": "TEXT NOT NULL DEFAULT ''",
+                "recovery_count": "INTEGER NOT NULL DEFAULT 0",
+                "recovery_history_json": "TEXT NOT NULL DEFAULT '[]'",
+            }
+            for name, declaration in additive_columns.items():
+                if name not in columns:
+                    conn.execute(
+                        f"ALTER TABLE social_research_tasks ADD COLUMN {name} {declaration}"
+                    )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_social_research_chat "
+                "ON social_research_tasks(delivery_chat_key, updated_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_social_research_source_fingerprint "
+                "ON social_research_tasks(source_fingerprint, updated_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_social_research_source_event "
+                "ON social_research_tasks(source_event_id, updated_at DESC)"
+            )
 
     def enqueue(
         self,
         *,
         session_id: str,
+        delivery_identity: dict[str, Any],
         instruction: str,
         source_event_id: str = "",
         dispatch_event_id: str = "",
@@ -466,6 +645,9 @@ class SocialResearchTaskStore:
         now: Optional[float] = None,
     ) -> tuple[dict[str, Any], bool]:
         now = float(now if now is not None else time.time())
+        identity = _validated_delivery_identity(delivery_identity)
+        if str(session_id or "").strip()[:160] != identity["canonical_persisted_session_id"]:
+            raise ValueError("transient session identity rejected")
         safe_instruction = _bounded_text(instruction, 12_000)
         safe_url = _safe_public_url(canonical_url)
         raw_source = str(canonical_source_id or "").strip()
@@ -478,21 +660,31 @@ class SocialResearchTaskStore:
         action_json = _canonical_json([v for v in actions if v])
         safe_constraints = [_bounded_text(v, 120) for v in (constraints or ())][0:24]
         constraints_json = _canonical_json([v for v in safe_constraints if v])
+        safe_source_event = _bounded_text(source_event_id, 160)
+        if identity["source_event_id"] and safe_source_event != identity["source_event_id"]:
+            raise ValueError("source event does not match durable identity")
+        source_fp = identity["source_fingerprint"] or canonical_source_fingerprint(safe_url)
         key = _task_key(
-            session_id=_bounded_text(session_id, 160),
-            source_event_id=_bounded_text(source_event_id, 160),
+            session_id=identity["delivery_chat_key"],
+            source_event_id=safe_source_event,
             dispatch_event_id=_bounded_text(dispatch_event_id, 160),
             canonical_source_id=safe_source,
             instruction=safe_instruction,
         )
         task_id = "social_" + uuid.uuid4().hex
         params = (
-            task_id, key, _bounded_text(session_id, 160),
-            _bounded_text(source_event_id, 160), _bounded_text(dispatch_event_id, 160),
+            task_id, key, identity["canonical_persisted_session_id"],
+            safe_source_event, _bounded_text(dispatch_event_id, 160),
             safe_source, _bounded_text(source_type, 40), safe_url, safe_instruction,
             action_json, constraints_json, _bounded_text(expected_item_scope, 500),
             _bounded_text(capture_status, 40), _bounded_text(public_evidence_state, 1200),
-            _bounded_text(pending_task_id, 256), now, now, now + 30 * 86400,
+            _bounded_text(pending_task_id, 256),
+            identity["correlation_schema_version"], identity["platform"],
+            identity["adapter_name"], identity["delivery_chat_key"],
+            identity["canonical_persisted_session_id"], source_fp,
+            identity["delivery_route"], identity["delivery_channel"],
+            _canonical_json(identity["reply_metadata"]), identity["validated_at"],
+            now, now, now + 30 * 86400,
         )
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -509,9 +701,17 @@ class SocialResearchTaskStore:
                     canonical_source_id, source_type, canonical_url, instruction,
                     requested_actions_json, constraints_json, expected_item_scope,
                     capture_status, public_evidence_state, pending_task_id,
-                    status, delivery_state, created_at, updated_at, expires_at
+                    correlation_schema_version, delivery_platform,
+                    delivery_adapter_name, delivery_chat_key,
+                    canonical_persisted_session_id, source_fingerprint,
+                    delivery_route, delivery_channel, reply_metadata_json,
+                    correlation_validated_at, status, delivery_state,
+                    research_state, delivery_phase, notification_state,
+                    created_at, updated_at, expires_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                          'queued', 'pending', ?, ?, ?)
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          'queued', 'pending', 'queued', 'not_ready',
+                          'not_required', ?, ?, ?)
                 """,
                 params,
             )
@@ -532,6 +732,286 @@ class SocialResearchTaskStore:
                 (_bounded_text(session_id, 160),),
             ).fetchone()
         return dict(row) if row else None
+
+    def active_for_chat(self, delivery_chat_key: str) -> Optional[dict[str, Any]]:
+        chat_key = str(delivery_chat_key or "")[:64]
+        if not re.fullmatch(r"chat:[0-9a-f]{48}", chat_key):
+            return None
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM social_research_tasks
+                WHERE delivery_chat_key=?
+                  AND status IN ('queued','running','retry','partial')
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (chat_key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def recent_for_identity(
+        self,
+        *,
+        delivery_chat_key: str = "",
+        task_id: str = "",
+        source_event_id: str = "",
+        source_fingerprint: str = "",
+        canonical_source_id: str = "",
+        limit: int = 6,
+    ) -> list[dict[str, Any]]:
+        """Find active or terminal work without relying on the current session."""
+        predicates: list[str] = []
+        params: list[Any] = []
+        for column, value, bound in (
+            ("task_id", task_id, 160),
+            ("source_event_id", source_event_id, 160),
+            ("source_fingerprint", source_fingerprint, 96),
+            ("canonical_source_id", canonical_source_id, 256),
+            ("delivery_chat_key", delivery_chat_key, 64),
+        ):
+            clean = str(value or "").strip()[:bound]
+            if column == "task_id" and not re.fullmatch(r"social_[0-9a-f]{32}", clean):
+                clean = ""
+            elif column == "delivery_chat_key" and not re.fullmatch(
+                r"chat:[0-9a-f]{48}", clean
+            ):
+                clean = ""
+            elif column == "source_fingerprint" and not re.fullmatch(
+                r"[a-z0-9_-]+:[A-Za-z0-9_.:-]{1,80}", clean
+            ):
+                clean = ""
+            if clean:
+                predicates.append(f"{column} = ?")
+                params.append(clean)
+        if not predicates:
+            return []
+        params.append(max(1, min(int(limit), 20)))
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM social_research_tasks WHERE "
+                + " OR ".join(predicates)
+                + " ORDER BY updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def legacy_candidates(
+        self, platform: str, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        safe_platform = re.sub(r"[^a-z0-9_-]", "", str(platform or "").casefold())[:40]
+        if not safe_platform:
+            return []
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM social_research_tasks
+                WHERE correlation_schema_version != ?
+                  AND (
+                      LOWER(delivery_platform)=?
+                      OR LOWER(source_event_id) LIKE ?
+                  )
+                ORDER BY updated_at DESC LIMIT ?
+                """,
+                (
+                    SOCIAL_CORRELATION_SCHEMA_VERSION,
+                    safe_platform,
+                    safe_platform + ":%",
+                    max(1, min(int(limit), 50)),
+                ),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def discard_unacknowledged(self, task_id: str) -> bool:
+        """Remove only a pristine job that failed post-commit queue validation."""
+        with self._connection() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM social_research_tasks
+                WHERE task_id=? AND status='queued' AND revision=1
+                  AND research_attempt_count=0 AND result_text=''
+                  AND delivery_state='pending' AND delivery_phase='not_ready'
+                """,
+                (str(task_id or "")[:160],),
+            )
+        return cur.rowcount == 1
+
+    def validate_queued_task(self, task_id: str) -> tuple[bool, str]:
+        row = self.get(task_id)
+        if not row:
+            return False, "durable task commit missing"
+        if str(row.get("status") or "") != "queued":
+            return False, "durable task is not queued"
+        if str(row.get("correlation_schema_version") or "") != SOCIAL_CORRELATION_SCHEMA_VERSION:
+            return False, "durable delivery identity missing"
+        if not str(row.get("canonical_persisted_session_id") or ""):
+            return False, "canonical persisted session missing"
+        if not str(row.get("delivery_chat_key") or ""):
+            return False, "durable chat correlation missing"
+        if not (str(row.get("canonical_url") or "") or str(row.get("canonical_source_id") or "")):
+            return False, "research source missing"
+        if str(row.get("capture_status") or "").casefold() not in {
+            "created", "existing", "enriched", "already_captured", "captured"
+        }:
+            return False, "source capture was not committed"
+        return True, ""
+
+    def cancel_task(
+        self, task_id: str, *, now: Optional[float] = None
+    ) -> Optional[dict[str, Any]]:
+        now = float(now if now is not None else time.time())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM social_research_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if row is None or row["status"] in {"cancelled"} or row["delivery_state"] == "delivered":
+                conn.commit()
+                return None
+            conn.execute(
+                """
+                UPDATE social_research_tasks
+                SET status='cancelled', research_state='cancelled',
+                    delivery_phase='cancelled', delivery_state='suppressed',
+                    notification_state='not_required', lease_owner=NULL,
+                    lease_expires_at=NULL, updated_at=?, completed_at=COALESCE(completed_at, ?)
+                WHERE task_id=?
+                """,
+                (now, now, task_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM social_research_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            conn.commit()
+        return dict(updated) if updated else None
+
+    def resume_task(
+        self, task_id: str, *, reason: str = "operator_resume",
+        now: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Resume the same durable row while preserving its prior failure audit."""
+        now = float(now if now is not None else time.time())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM social_research_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if row is None or row["status"] == "cancelled" or row["delivery_state"] == "delivered":
+                conn.commit()
+                return None
+            try:
+                history = json.loads(row["recovery_history_json"] or "[]")
+            except (TypeError, ValueError):
+                history = []
+            history.append({
+                "at": now,
+                "reason": _bounded_text(reason, 80),
+                "prior_status": str(row["status"] or ""),
+                "prior_research_state": str(row["research_state"] or ""),
+                "prior_delivery_phase": str(row["delivery_phase"] or ""),
+                "prior_retry_count": int(row["retry_count"] or 0),
+                "prior_delivery_retry_count": int(row["delivery_retry_count"] or 0),
+                "prior_error": _bounded_text(
+                    row["delivery_last_error"] or row["result_text"], 300
+                ),
+            })
+            has_result = bool(str(row["result_text"] or "").strip()) and not str(
+                row["result_text"] or ""
+            ).startswith("Research worker failed:")
+            if has_result and str(row["research_state"] or "") in {
+                "succeeded", "checkpointed"
+            }:
+                status = str(row["status"] or "completed")
+                research_state = str(row["research_state"])
+                delivery_phase = "pending"
+            else:
+                status = "queued"
+                research_state = "queued"
+                delivery_phase = "not_ready"
+            conn.execute(
+                """
+                UPDATE social_research_tasks
+                SET status=?, research_state=?, delivery_phase=?,
+                    delivery_state='pending', notification_state='not_required',
+                    notification_claimed_at=NULL, notification_retry_count=0,
+                    notification_last_error='', lease_owner=NULL,
+                    lease_expires_at=NULL, retry_count=0, next_attempt_at=0,
+                    delivery_claimed_at=NULL, delivery_retry_count=0,
+                    delivery_last_error='', recovery_count=recovery_count+1,
+                    recovery_history_json=?, revision=revision+1,
+                    updated_at=?, completed_at=CASE WHEN ?='queued' THEN NULL ELSE completed_at END
+                WHERE task_id=?
+                """,
+                (
+                    status, research_state, delivery_phase,
+                    _canonical_json(history[-20:]), now, status, task_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM social_research_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            conn.commit()
+        return dict(updated) if updated else None
+
+    def repair_correlation(
+        self,
+        task_id: str,
+        delivery_identity: dict[str, Any],
+        *,
+        evidence: str,
+        now: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Repair one legacy row only after the caller proves a unique route."""
+        identity = _validated_delivery_identity(delivery_identity)
+        now = float(now if now is not None else time.time())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM social_research_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            try:
+                audit = json.loads(row["correlation_audit_json"] or "[]")
+            except (TypeError, ValueError):
+                audit = []
+            audit.append({
+                "at": now,
+                "version": identity["correlation_schema_version"],
+                "evidence": _bounded_text(evidence, 300),
+                "prior_session_sha256": hashlib.sha256(
+                    str(row["session_id"] or "").encode("utf-8", "replace")
+                ).hexdigest()[:16],
+            })
+            conn.execute(
+                """
+                UPDATE social_research_tasks
+                SET session_id=?, canonical_persisted_session_id=?,
+                    correlation_schema_version=?, delivery_platform=?,
+                    delivery_adapter_name=?, delivery_chat_key=?,
+                    source_fingerprint=CASE WHEN source_fingerprint='' THEN ? ELSE source_fingerprint END,
+                    delivery_route=?, delivery_channel=?, reply_metadata_json=?,
+                    correlation_validated_at=?, correlation_repaired_at=?,
+                    correlation_audit_json=?, updated_at=?
+                WHERE task_id=?
+                """,
+                (
+                    identity["canonical_persisted_session_id"],
+                    identity["canonical_persisted_session_id"],
+                    identity["correlation_schema_version"], identity["platform"],
+                    identity["adapter_name"], identity["delivery_chat_key"],
+                    identity["source_fingerprint"], identity["delivery_route"],
+                    identity["delivery_channel"],
+                    _canonical_json(identity["reply_metadata"]),
+                    identity["validated_at"], now,
+                    _canonical_json(audit[-20:]), now, task_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM social_research_tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            conn.commit()
+        return dict(updated) if updated else None
 
     def append_continuation(
         self, task_id: str, instruction: str, *, constraints: Optional[Iterable[Any]] = None,
@@ -566,6 +1046,10 @@ class SocialResearchTaskStore:
                 UPDATE social_research_tasks
                 SET instruction = ?, constraints_json = ?, revision = revision + 1,
                     status = ?,
+                    research_state = CASE
+                        WHEN status='running' THEN 'running' ELSE 'queued' END,
+                    delivery_phase = CASE
+                        WHEN delivery_state='claimed' THEN delivery_phase ELSE 'not_ready' END,
                     completed_at = CASE WHEN status='partial' THEN NULL ELSE completed_at END,
                     retry_count = CASE WHEN status='partial' THEN 0 ELSE retry_count END,
                     updated_at = ?, next_attempt_at = 0
@@ -597,14 +1081,19 @@ class SocialResearchTaskStore:
             conn.execute(
                 """
                 UPDATE social_research_tasks
-                SET status='cancelled', delivery_state='suppressed', lease_owner=NULL,
+                SET status='cancelled', research_state='cancelled',
+                    delivery_phase='cancelled', delivery_state='suppressed',
+                    notification_state='not_required', lease_owner=NULL,
                     lease_expires_at=NULL, updated_at=?, completed_at=?
                 WHERE task_id=?
                 """,
                 (now, now, row["task_id"]),
             )
             conn.commit()
-        return dict(row)
+            updated = conn.execute(
+                "SELECT * FROM social_research_tasks WHERE task_id=?", (row["task_id"],)
+            ).fetchone()
+        return dict(updated) if updated else None
 
     def claim_next(
         self, worker_id: str, *, lease_seconds: float = 1800.0,
@@ -617,6 +1106,7 @@ class SocialResearchTaskStore:
                 """
                 SELECT * FROM social_research_tasks
                 WHERE status IN ('queued','retry','running')
+                  AND research_state IN ('queued','running')
                   AND next_attempt_at <= ?
                   AND (status != 'running' OR lease_expires_at IS NULL OR lease_expires_at <= ?)
                   AND expires_at > ?
@@ -633,7 +1123,9 @@ class SocialResearchTaskStore:
             conn.execute(
                 """
                 UPDATE social_research_tasks
-                SET status='running', lease_owner=?, lease_expires_at=?,
+                SET status='running', research_state='running',
+                    research_attempt_count=research_attempt_count+1,
+                    lease_owner=?, lease_expires_at=?,
                     claimed_revision=revision, updated_at=?
                 WHERE task_id=?
                 """,
@@ -663,8 +1155,9 @@ class SocialResearchTaskStore:
                 conn.execute(
                     """
                     UPDATE social_research_tasks
-                    SET status='queued', lease_owner=NULL, lease_expires_at=NULL,
-                        updated_at=?, next_attempt_at=0
+                    SET status='queued', research_state='queued',
+                        delivery_phase='not_ready', lease_owner=NULL,
+                        lease_expires_at=NULL, updated_at=?, next_attempt_at=0
                     WHERE task_id=?
                     """,
                     (now, task_id),
@@ -672,6 +1165,7 @@ class SocialResearchTaskStore:
                 conn.commit()
                 return "requeued_for_continuation"
             status = "partial" if partial else "completed"
+            research_state = "checkpointed" if partial else "succeeded"
             unresolved_json = _canonical_json([
                 _bounded_text(value, 300) for value in (unresolved or ())
                 if _bounded_text(value, 300)
@@ -680,9 +1174,13 @@ class SocialResearchTaskStore:
                 """
                 UPDATE social_research_tasks
                 SET status=?, result_text=?, unresolved_json=?, lease_owner=NULL,
-                    lease_expires_at=NULL, delivery_state='pending',
+                    lease_expires_at=NULL, research_state=?,
+                    delivery_state='pending', delivery_phase='pending',
                     delivery_claimed_at=NULL, delivery_retry_count=0,
                     delivery_last_error='', reconciliation_state='pending',
+                    notification_state='not_required', notification_claimed_at=NULL,
+                    notification_retry_count=0, notification_last_error='',
+                    last_error_category='',
                     reconciliation_retry_count=0,
                     reconciliation_next_attempt_at=0,
                     reconciliation_claimed_revision=NULL,
@@ -690,7 +1188,10 @@ class SocialResearchTaskStore:
                     updated_at=?, completed_at=?
                 WHERE task_id=?
                 """,
-                (status, _bounded_text(result_text, 32_000), unresolved_json, now, now, task_id),
+                (
+                    status, _bounded_text(result_text, 32_000), unresolved_json,
+                    research_state, now, now, task_id,
+                ),
             )
             conn.commit()
             return status
@@ -711,24 +1212,32 @@ class SocialResearchTaskStore:
             retry_count = int(row["retry_count"] or 0) + 1
             if retry_count <= max_retries and row["status"] != "cancelled":
                 status = "retry"
+                research_state = "queued"
                 next_attempt = now + min(300.0, 15.0 * (2 ** (retry_count - 1)))
-                delivery = "pending"
+                delivery_phase = "not_ready"
+                notification = "not_required"
             else:
                 status = "failed"
+                research_state = "failed"
                 next_attempt = 0
-                delivery = "pending"
+                delivery_phase = "pending"
+                notification = "pending"
             conn.execute(
                 """
                 UPDATE social_research_tasks
                 SET status=?, retry_count=?, next_attempt_at=?, result_text=?,
-                    delivery_state=?, lease_owner=NULL, lease_expires_at=NULL,
+                    research_state=?, delivery_state='pending', delivery_phase=?,
+                    notification_state=?, notification_claimed_at=NULL,
+                    last_error_category='failed_research',
+                    lease_owner=NULL, lease_expires_at=NULL,
                     updated_at=?, completed_at=CASE WHEN ?='failed' THEN ? ELSE completed_at END
                 WHERE task_id=?
                 """,
                 (
                     status, retry_count, next_attempt,
                     _bounded_text(f"Research worker failed: {error}", 1_000),
-                    delivery, now, status, now, task_id,
+                    research_state, delivery_phase, notification,
+                    now, status, now, task_id,
                 ),
             )
             conn.commit()
@@ -748,8 +1257,10 @@ class SocialResearchTaskStore:
             row = conn.execute(
                 """
                 SELECT * FROM social_research_tasks
-                WHERE task_id=? AND status IN ('completed','partial','failed')
+                WHERE task_id=? AND status IN ('completed','partial')
+                  AND research_state IN ('succeeded','checkpointed')
                   AND delivery_state='pending'
+                  AND delivery_phase IN ('pending','retrying')
                 """,
                 (task_id,),
             ).fetchone()
@@ -759,7 +1270,8 @@ class SocialResearchTaskStore:
             conn.execute(
                 """
                 UPDATE social_research_tasks
-                SET delivery_state='claimed', delivery_claimed_at=?, updated_at=?
+                SET delivery_state='claimed', delivery_phase='pending',
+                    delivery_claimed_at=?, updated_at=?
                 WHERE task_id=? AND delivery_state='pending'
                 """,
                 (now, now, task_id),
@@ -767,12 +1279,94 @@ class SocialResearchTaskStore:
             conn.commit()
         return dict(row)
 
+    def claim_failure_notification(
+        self, task_id: str, *, now: Optional[float] = None
+    ) -> Optional[dict[str, Any]]:
+        """Claim the one user-visible research-failure notice durably."""
+        now = float(now if now is not None else time.time())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT * FROM social_research_tasks
+                WHERE task_id=? AND status='failed' AND research_state='failed'
+                  AND notification_state IN ('pending','retrying')
+                  AND delivery_state='pending'
+                  AND delivery_phase IN ('pending','retrying')
+                  AND next_attempt_at <= ?
+                """,
+                (task_id, now),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            conn.execute(
+                """
+                UPDATE social_research_tasks
+                SET notification_state='claimed', notification_claimed_at=?,
+                    delivery_state='claimed', delivery_claimed_at=?, updated_at=?
+                WHERE task_id=? AND notification_state IN ('pending','retrying')
+                  AND delivery_state='pending'
+                """,
+                (now, now, now, task_id),
+            )
+            conn.commit()
+        return dict(row)
+
+    def next_pending_notification(
+        self, *, now: Optional[float] = None
+    ) -> Optional[dict[str, Any]]:
+        now = float(now if now is not None else time.time())
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM social_research_tasks
+                WHERE status='failed' AND research_state='failed'
+                  AND notification_state IN ('pending','retrying')
+                  AND delivery_state='pending'
+                  AND delivery_phase IN ('pending','retrying')
+                  AND next_attempt_at <= ?
+                  AND notification_retry_count <= 3
+                ORDER BY completed_at, created_at LIMIT 1
+                """,
+                (now,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def recover_stale_delivery_claims(
+        self, *, older_than: float = 600.0, now: Optional[float] = None
+    ) -> int:
+        """Make ambiguous stale sends visible without risking a duplicate."""
+        now = float(now if now is not None else time.time())
+        cutoff = now - max(30.0, float(older_than))
+        with self._connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE social_research_tasks
+                SET delivery_state='pending', delivery_phase='blocked',
+                    notification_state=CASE
+                        WHEN status='failed' THEN 'blocked' ELSE notification_state END,
+                    notification_last_error=CASE
+                        WHEN status='failed' THEN 'ambiguous stale delivery claim'
+                        ELSE notification_last_error END,
+                    delivery_last_error='ambiguous stale delivery claim',
+                    updated_at=?
+                WHERE delivery_state='claimed' AND delivery_claimed_at IS NOT NULL
+                  AND delivery_claimed_at <= ?
+                """,
+                (now, cutoff),
+            )
+        return int(cur.rowcount)
+
     def mark_delivered(self, task_id: str, *, now: Optional[float] = None) -> bool:
         now = float(now if now is not None else time.time())
         with self._connection() as conn:
             cur = conn.execute(
                 """
-                UPDATE social_research_tasks SET delivery_state='delivered', updated_at=?
+                UPDATE social_research_tasks
+                SET delivery_state='delivered', delivery_phase='delivered',
+                    notification_state=CASE WHEN status='failed' THEN 'delivered' ELSE notification_state END,
+                    updated_at=?
                 WHERE task_id=? AND delivery_state='claimed'
                 """,
                 (now, task_id),
@@ -799,22 +1393,36 @@ class SocialResearchTaskStore:
             retry_count = int(row["delivery_retry_count"] or 0) + 1
             if retry_count <= max_retries:
                 state = "pending"
+                phase = "retrying"
                 next_attempt = now + max(
                     1.0, min(300.0, retry_delay * (2 ** (retry_count - 1)))
                 )
             else:
-                # An explicit rejection proves no external delivery occurred,
-                # but retrying forever could starve queued research work.
-                state = "suppressed"
+                # Keep the result visible and recoverable.  A blocked phase is
+                # terminal for automatic retries, never silent suppression.
+                state = "blocked"
+                phase = "blocked"
                 next_attempt = 0.0
             conn.execute(
                 """
-                UPDATE social_research_tasks SET delivery_state=?,
+                UPDATE social_research_tasks SET delivery_state='pending',
+                    delivery_phase=?,
                     delivery_retry_count=?, delivery_last_error=?,
+                    notification_state=CASE
+                        WHEN status='failed' AND ?='blocked' THEN 'blocked'
+                        WHEN status='failed' THEN 'retrying'
+                        ELSE notification_state END,
+                    notification_retry_count=CASE
+                        WHEN status='failed' THEN ? ELSE notification_retry_count END,
+                    notification_last_error=CASE
+                        WHEN status='failed' THEN ? ELSE notification_last_error END,
                     next_attempt_at=?, updated_at=?
                 WHERE task_id=? AND delivery_state='claimed'
                 """,
                 (
+                    phase,
+                    retry_count,
+                    _bounded_text(error, 300),
                     state,
                     retry_count,
                     _bounded_text(error, 300),
@@ -834,8 +1442,11 @@ class SocialResearchTaskStore:
             row = conn.execute(
                 """
                 SELECT * FROM social_research_tasks
-                WHERE status IN ('completed','partial','failed')
-                  AND delivery_state='pending' AND next_attempt_at <= ?
+                WHERE status IN ('completed','partial')
+                  AND research_state IN ('succeeded','checkpointed')
+                  AND delivery_state='pending'
+                  AND delivery_phase IN ('pending','retrying')
+                  AND next_attempt_at <= ?
                   AND delivery_retry_count <= 3
                 ORDER BY completed_at, created_at LIMIT 1
                 """,
@@ -1023,7 +1634,9 @@ class SocialResearchTaskStore:
                 """
                 UPDATE social_research_tasks
                 SET status='failed', result_text='Research task expired before completion.',
-                    delivery_state='suppressed', lease_owner=NULL,
+                    research_state='failed', delivery_state='pending',
+                    delivery_phase='pending', notification_state='pending',
+                    last_error_category='failed_research', lease_owner=NULL,
                     lease_expires_at=NULL, updated_at=?, completed_at=?
                 WHERE expires_at <= ? AND status IN ('queued','running','retry')
                 """,
@@ -1035,7 +1648,10 @@ class SocialResearchTaskStore:
             expired_claims = conn.execute(
                 """
                 UPDATE social_research_tasks
-                SET delivery_state='suppressed', updated_at=?
+                SET delivery_state='pending', delivery_phase='blocked',
+                    notification_state=CASE
+                        WHEN status='failed' THEN 'blocked' ELSE notification_state END,
+                    delivery_last_error='ambiguous expired delivery claim', updated_at=?
                 WHERE expires_at <= ?
                   AND status IN ('completed','partial','failed')
                   AND delivery_state='claimed'
@@ -1047,7 +1663,10 @@ class SocialResearchTaskStore:
                 DELETE FROM social_research_tasks
                 WHERE expires_at <= ?
                   AND status IN ('completed','partial','failed','cancelled')
-                  AND delivery_state IN ('delivered','suppressed')
+                  AND (
+                      delivery_state='delivered'
+                      OR (status='cancelled' AND delivery_state='suppressed')
+                  )
                   AND completed_at <= ?
                 """,
                 (now, now - 7 * 86400),
