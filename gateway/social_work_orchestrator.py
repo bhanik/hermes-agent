@@ -261,6 +261,7 @@ def classify_social_work(
     *,
     routing_classification: str = "",
     requested_actions: Optional[Iterable[Any]] = None,
+    typed_actions: Optional[Iterable[Any]] = None,
     expected_item_count: Optional[int] = None,
     attachment_count: int = 0,
     public_fetches_expected: int = 0,
@@ -280,9 +281,13 @@ def classify_social_work(
     visible = re.sub(r"\s+", " ", visible).strip()
     actions = [
         _bounded_text(value, 120).lower()
-        for value in (requested_actions or ())
+        for value in [*(requested_actions or ()), *(typed_actions or ())]
         if _bounded_text(value, 120)
     ][:20]
+    actions = list(dict.fromkeys(actions))
+    bounded_mutation = bool(
+        {"calendar_create", "attendee_invite"}.intersection(actions)
+    )
     url_count = len(_URL_RE.findall(text))
 
     # Cancellation is a bounded control operation on an existing durable job,
@@ -388,6 +393,13 @@ def classify_social_work(
         or estimated_tools > FOREGROUND_MAX_TOOL_OPERATIONS
         or estimated_network > FOREGROUND_MAX_NETWORK_OPERATIONS
     )
+    if background and bounded_mutation:
+        return WorkClassification(
+            FOREGROUND_BOUNDED,
+            max(1, estimated_tools),
+            estimated_network,
+            tuple(dict.fromkeys([*reasons, "bounded_calendar_mutation"])),
+        )
     if background:
         return WorkClassification(
             BACKGROUND_REQUIRED,
@@ -397,11 +409,14 @@ def classify_social_work(
         )
 
     if actionable_route or deep_action or save:
+        bounded_reasons = list(reasons or ["bounded_action"])
+        if bounded_mutation:
+            bounded_reasons.append("bounded_calendar_mutation")
         return WorkClassification(
             FOREGROUND_BOUNDED,
             max(1, estimated_tools),
             estimated_network,
-            tuple(dict.fromkeys(reasons or ["bounded_action"])),
+            tuple(dict.fromkeys(bounded_reasons)),
         )
     return WorkClassification(
         FOREGROUND_SIMPLE,

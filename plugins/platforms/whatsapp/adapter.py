@@ -16,6 +16,7 @@ with different backends via a bridge pattern.
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import platform
@@ -39,6 +40,75 @@ logger = logging.getLogger(__name__)
 # Inbound owner-typed WhatsApp text is prefixed at MessageEvent construction so
 # transcripts stay disambiguated even if downstream plugins fail before silent_ingest.
 _OWNER_REPLY_PREFIX = "[owner reply] "
+
+_LINK_PREVIEW_SCALAR_LIMITS = {
+    "title": 300,
+    "description": 1200,
+    "creator": 300,
+    "source_name": 100,
+    "site_name": 100,
+    "media_type": 40,
+    "external_ad_reply_title": 300,
+    "external_ad_reply_body": 1200,
+    "provenance": 80,
+    "captured_at": 80,
+}
+
+
+def _bounded_link_preview(raw: Any) -> Dict[str, Any]:
+    """Allowlist one bounded native preview without persisting raw payloads."""
+    if not isinstance(raw, dict):
+        return {}
+    from gateway.social_source import canonicalize_public_url
+
+    preview: Dict[str, Any] = {}
+    for key in ("canonical_url", "matched_text", "source_url", "external_ad_reply_source_url"):
+        value = canonicalize_public_url(raw.get(key))
+        if value:
+            preview[key] = value
+    for key, limit in _LINK_PREVIEW_SCALAR_LIMITS.items():
+        value = raw.get(key)
+        if not isinstance(value, (str, int, float)):
+            continue
+        cleaned = re.sub(
+            r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", str(value)
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()[:limit]
+        if cleaned:
+            preview[key] = cleaned
+    preview["description_is_preview_evidence"] = bool(
+        raw.get("description_is_preview_evidence", True)
+    )
+
+    thumbnail_present = bool(raw.get("thumbnail_present"))
+    thumbnail_path = str(raw.get("thumbnail_path") or "")
+    thumbnail_sha256 = str(raw.get("thumbnail_sha256") or "").casefold()
+    valid_thumbnail = False
+    if (
+        thumbnail_present
+        and os.path.isabs(thumbnail_path)
+        and _is_allowed_bridge_path(thumbnail_path)
+        and re.fullmatch(r"[0-9a-f]{64}", thumbnail_sha256)
+    ):
+        try:
+            path = Path(thumbnail_path)
+            if path.is_file() and path.stat().st_size <= 512 * 1024:
+                actual = hashlib.sha256(path.read_bytes()).hexdigest()
+                valid_thumbnail = actual == thumbnail_sha256
+        except OSError:
+            valid_thumbnail = False
+    preview["thumbnail_present"] = valid_thumbnail
+    if valid_thumbnail:
+        preview["thumbnail_path"] = thumbnail_path
+        preview["thumbnail_sha256"] = thumbnail_sha256
+        for key in ("thumbnail_width", "thumbnail_height"):
+            try:
+                value = int(raw.get(key) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if 0 < value <= 16384:
+                preview[key] = value
+    return preview
 
 
 def _listener_pids_on_port(port: int) -> list:
@@ -1481,6 +1551,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                             print(f"[{self.name}] Failed to read document text: {e}", flush=True)
 
             metadata: Dict[str, Any] = {}
+            link_preview = _bounded_link_preview(data.get("linkPreview"))
+            if link_preview:
+                metadata["link_preview"] = link_preview
             native_type = str(data.get("nativeType") or "").strip()
             native_metadata = data.get("nativeMetadata")
             if native_type:

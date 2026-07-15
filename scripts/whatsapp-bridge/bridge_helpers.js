@@ -1,6 +1,17 @@
 import path from 'path';
-import { mkdirSync, writeFileSync } from 'fs';
-import { randomBytes } from 'crypto';
+import {
+  chmodSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'fs';
+import { createHash, randomBytes } from 'crypto';
 
 export const MIME_MAP = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
@@ -38,6 +49,198 @@ export function getContextInfo(messageContent) {
     }
   }
   return {};
+}
+
+const PREVIEW_MAX_THUMBNAIL_BYTES = 512 * 1024;
+const PREVIEW_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const PREVIEW_TRACKING_KEYS = new Set([
+  'fbclid', 'gclid', 'igshid', 'mc_cid', 'mc_eid', 'ref', 'ref_src',
+  'source', 'feature', 'si', 'spm',
+]);
+const PREVIEW_SECRET_KEYS = new Set([
+  'access_token', 'api_key', 'auth', 'authorization', 'code', 'cookie',
+  'credential', 'key', 'media_key', 'password', 'session', 'sessionid',
+  'signature', 'sig', 'secret', 'token', 'x-amz-credential',
+  'x-amz-security-token', 'x-amz-signature', 'x-goog-credential',
+  'x-goog-signature',
+]);
+
+function boundedPreviewText(value, limit) {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  return String(value)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit);
+}
+
+function canonicalPreviewUrl(value) {
+  const candidate = boundedPreviewText(value, 4096);
+  if (!candidate) return '';
+  try {
+    const parsed = new URL(candidate);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return '';
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return '';
+    if (host.includes(':')) return '';
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      const octets = ipv4.slice(1).map(Number);
+      if (octets.some(value => value > 255)) return '';
+      const [a, b] = octets;
+      if (
+        a === 0 || a === 10 || a === 127 || a >= 224
+        || (a === 100 && b >= 64 && b <= 127)
+        || (a === 169 && b === 254)
+        || (a === 172 && b >= 16 && b <= 31)
+        || (a === 192 && b === 168)
+        || (a === 198 && (b === 18 || b === 19))
+      ) return '';
+    }
+    if (/(?:^|\/)(?:access[-_]?token|api[-_]?key|auth(?:orization)?|credential|cookie|media[-_]?key|password|session(?:id)?|signature|secret|token)(?:\/|$)/i.test(parsed.pathname)) return '';
+    for (const key of [...parsed.searchParams.keys()]) {
+      const lowered = key.toLowerCase();
+      const normalized = lowered.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+      if (
+        lowered.startsWith('utm_')
+        || PREVIEW_TRACKING_KEYS.has(lowered)
+        || PREVIEW_SECRET_KEYS.has(lowered)
+        || PREVIEW_SECRET_KEYS.has(normalized)
+        || /_(?:token|secret|signature|credential|password)$/.test(normalized)
+      ) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    parsed.hash = '';
+    if ((parsed.protocol === 'https:' && parsed.port === '443') || (parsed.protocol === 'http:' && parsed.port === '80')) {
+      parsed.port = '';
+    }
+    return parsed.toString().slice(0, 2048);
+  } catch {
+    return '';
+  }
+}
+
+function strictThumbnailBuffer(value) {
+  let buffer = null;
+  if (Buffer.isBuffer(value)) {
+    buffer = value;
+  } else if (value instanceof Uint8Array) {
+    buffer = Buffer.from(value);
+  } else if (typeof value === 'string' && value.length <= Math.ceil(PREVIEW_MAX_THUMBNAIL_BYTES * 4 / 3) + 8) {
+    const compact = value.replace(/\s+/g, '');
+    if (!compact || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return null;
+    buffer = Buffer.from(compact, 'base64');
+    if (buffer.toString('base64').replace(/=+$/, '') !== compact.replace(/=+$/, '')) return null;
+  }
+  if (!buffer || buffer.length === 0 || buffer.length > PREVIEW_MAX_THUMBNAIL_BYTES) return null;
+  const png = buffer.length >= 20
+    && buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+    && buffer.includes(Buffer.from('IEND'));
+  const jpeg = buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8
+    && buffer[buffer.length - 2] === 0xff && buffer[buffer.length - 1] === 0xd9;
+  const webp = buffer.length >= 16 && buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+  if (!png && !jpeg && !webp) return null;
+  return { buffer, ext: png ? '.png' : jpeg ? '.jpg' : '.webp' };
+}
+
+function prunePreviewCache(dir) {
+  if (!dir) return;
+  const cutoff = Date.now() - PREVIEW_RETENTION_MS;
+  let examined = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (examined++ >= 128 || !/^preview_[0-9a-f]{64}\.(?:png|jpg|webp)$/.test(name)) continue;
+      const candidate = path.join(dir, name);
+      try {
+        if (statSync(candidate).mtimeMs < cutoff) unlinkSync(candidate);
+      } catch {}
+    }
+  } catch {}
+}
+
+function persistPreviewThumbnail(value, cacheDirs = {}) {
+  const decoded = strictThumbnailBuffer(value);
+  const dir = cacheDirs.preview || cacheDirs.image;
+  if (!decoded || !dir) return {};
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  prunePreviewCache(dir);
+  const digest = createHash('sha256').update(decoded.buffer).digest('hex');
+  const destination = path.join(dir, `preview_${digest}${decoded.ext}`);
+  try {
+    const existing = statSync(destination);
+    if (existing.size === decoded.buffer.length) {
+      chmodSync(destination, 0o600);
+      return { thumbnail_path: destination, thumbnail_sha256: digest };
+    }
+  } catch {}
+  const temporary = path.join(dir, `.preview_${process.pid}_${randomBytes(6).toString('hex')}.tmp`);
+  let fd;
+  try {
+    fd = openSync(temporary, 'wx', 0o600);
+    writeSync(fd, decoded.buffer);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(temporary, destination);
+    chmodSync(destination, 0o600);
+    return { thumbnail_path: destination, thumbnail_sha256: digest };
+  } catch {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+    try { unlinkSync(temporary); } catch {}
+    return {};
+  }
+}
+
+export function normalizeLinkPreview(extendedText = {}, cacheDirs = {}, timestamp = null) {
+  const context = extendedText?.contextInfo && typeof extendedText.contextInfo === 'object'
+    ? extendedText.contextInfo : {};
+  const external = context.externalAdReply && typeof context.externalAdReply === 'object'
+    ? context.externalAdReply : {};
+  const matchedText = boundedPreviewText(extendedText?.matchedText, 2048);
+  const sourceUrl = canonicalPreviewUrl(external.sourceUrl);
+  const canonicalUrl = canonicalPreviewUrl(matchedText) || sourceUrl;
+  const title = boundedPreviewText(external.title, 300);
+  const description = boundedPreviewText(external.body, 1200);
+  const sourceName = boundedPreviewText(external.sourceType, 100);
+  const siteName = boundedPreviewText(external.sourceApp, 100);
+  const creator = boundedPreviewText(external.creator || external.username, 300);
+  const thumbnailValue = external.thumbnail ?? external.jpegThumbnail;
+  const thumbnail = persistPreviewThumbnail(thumbnailValue, cacheDirs);
+  const hasAny = Boolean(
+    matchedText || sourceUrl || canonicalUrl || title || description || sourceName
+    || siteName || creator || Object.keys(thumbnail).length
+  );
+  if (!hasAny) return null;
+  const mediaType = Number(external.mediaType) === 1
+    ? 'image' : Number(external.mediaType) === 2 ? 'video' : '';
+  let capturedAt = new Date().toISOString();
+  if (timestamp !== null && timestamp !== undefined) {
+    const numeric = Number(timestamp);
+    if (Number.isFinite(numeric)) capturedAt = new Date(numeric < 1e12 ? numeric * 1000 : numeric).toISOString();
+  }
+  return {
+    canonical_url: canonicalUrl,
+    matched_text: canonicalPreviewUrl(matchedText),
+    source_url: sourceUrl,
+    title,
+    description,
+    creator,
+    source_name: sourceName,
+    site_name: siteName,
+    media_type: mediaType,
+    external_ad_reply_title: title,
+    external_ad_reply_body: description,
+    external_ad_reply_source_url: sourceUrl,
+    provenance: 'whatsapp_baileys_external_ad_reply',
+    captured_at: capturedAt,
+    description_is_preview_evidence: true,
+    thumbnail_present: Boolean(thumbnail.thumbnail_path),
+    thumbnail_path: thumbnail.thumbnail_path || '',
+    thumbnail_sha256: thumbnail.thumbnail_sha256 || '',
+  };
 }
 
 export function createBoundedMessageStore(limit = 512) {
@@ -309,6 +512,11 @@ export async function extractBridgeEvent({
 }) {
   const messageContent = getMessageContent(msg);
   const contextInfo = getContextInfo(messageContent);
+  const linkPreview = normalizeLinkPreview(
+    messageContent.extendedTextMessage || {},
+    cacheDirs,
+    msg?.messageTimestamp,
+  );
   const mentionedIds = Array.from(new Set((contextInfo?.mentionedJid || []).map(normalizeWhatsAppId).filter(Boolean)));
   const quotedMessageId = contextInfo?.stanzaId || null;
   const quotedParticipant = normalizeWhatsAppId(contextInfo?.participant || '') || null;
@@ -475,6 +683,7 @@ export async function extractBridgeEvent({
     fileName,
     nativeType,
     nativeMetadata,
+    linkPreview,
     mediaUrls,
     mentionedIds,
     quotedMessageId,

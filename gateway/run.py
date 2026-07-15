@@ -9173,6 +9173,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             "visible_user_text": 4000,
             "preview_title": 500,
             "preview_description": 1200,
+            "preview_matched_text": 2048,
+            "preview_provenance": 80,
+            "preview_captured_at": 80,
+            "external_ad_reply_title": 300,
+            "external_ad_reply_body": 1200,
+            "external_ad_reply_source_url": 2048,
             "creator": 300,
             "source_name": 300,
             "site_name": 300,
@@ -9191,6 +9197,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             "unresolved_fields": (24, 120),
             "prior_task_constraints": (24, 120),
             "requested_actions": (20, 120),
+            "typed_actions": (8, 120),
             "evidence_signals": (20, 80),
         }
 
@@ -9222,7 +9229,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if not isinstance(value, (str, int, float, bool)):
                 continue
             cleaned = bounded(value, limit)
-            if key in {"canonical_url", "canonical_source_id"} and cleaned.startswith(("http://", "https://")):
+            if key in {
+                "canonical_url",
+                "preview_matched_text",
+                "external_ad_reply_source_url",
+            }:
+                cleaned = safe_public_url(cleaned)
+            elif key == "canonical_source_id" and cleaned.startswith(("http://", "https://")):
                 cleaned = safe_public_url(cleaned)
             if cleaned:
                 safe[key] = cleaned
@@ -9361,6 +9374,38 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             or not autonomous_empty_source
         )
         if continue_to_agent:
+            event_metadata = dict(getattr(event, "metadata", None) or {})
+            native_preview = event_metadata.get("link_preview")
+            has_actual_social_input = bool(
+                routing_classification
+                in {
+                    "source_only",
+                    "url_plus_question",
+                    "url_plus_actionable_instruction",
+                    "pending_social_task_continuation",
+                }
+                or canonical_social_context.get("canonical_url")
+                or re.search(r"https?://[^\s)\]>\"']+", str(getattr(event, "text", "") or ""), re.I)
+                or (getattr(event, "media_urls", None) or [])
+                or (isinstance(native_preview, dict) and bool(native_preview))
+            )
+            if not has_actual_social_input:
+                # Autonomous Intake also sees ordinary conversation and
+                # preferences. Preserve its dispatch finalizer correlation,
+                # but never reinterpret those turns as social work merely
+                # because they share a chat with an older pending task.
+                if route.get("dispatch_claimed") and route.get("dispatch_event_id"):
+                    event_metadata["_autonomous_pending_route"] = {
+                        "source_event_id": self._safe_autonomous_router_id(
+                            decision.get("source_event_id")
+                        ),
+                        "dispatch_event_id": self._safe_autonomous_router_id(
+                            route.get("dispatch_event_id")
+                        ),
+                        "routing_classification": routing_classification,
+                    }
+                event = dataclasses.replace(event, metadata=event_metadata)
+                return event, None, False
             completed = [
                 {
                     "kind": re.sub(r"[^a-z0-9_-]", "", str(a.get("kind") or "").lower())[:80],
@@ -9484,9 +9529,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "requested_actions": list(
                     safe_social_context.get("requested_actions") or []
                 )[:20],
+                "typed_actions": list(
+                    safe_social_context.get("typed_actions") or []
+                )[:8],
                 "prior_task_constraints": list(
                     safe_social_context.get("prior_task_constraints") or []
                 )[:24],
+                "has_social_input": has_actual_social_input,
             }
             if route.get("dispatch_claimed") and route.get("dispatch_event_id"):
                 metadata["_autonomous_pending_route"] = {
@@ -9919,6 +9968,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return True, f"Task {task_id}: {summary}"
 
     @staticmethod
+    def _social_watchdog_may_handoff(social: Any) -> bool:
+        """Keep bounded external mutations with their sole foreground owner."""
+        if not isinstance(social, dict):
+            return False
+        typed_actions = {
+            str(value).casefold() for value in (social.get("typed_actions") or ())
+        }
+        return not bool(
+            {"calendar_create", "attendee_invite"}.intersection(typed_actions)
+        )
+
+    @staticmethod
     def _social_background_acknowledgement(
         classification: Any, capture_status: str = ""
     ) -> str:
@@ -9981,6 +10042,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return None
         owner = str(social.get("response_owner") or "")
         if owner not in {"normal_agent", "research_action_agent"}:
+            return None
+        has_social_input = bool(
+            social.get("has_social_input")
+            or str(social.get("canonical_url") or "").startswith(("http://", "https://"))
+            or str(social.get("canonical_source_id") or "").startswith(("http://", "https://"))
+            or (getattr(event, "media_urls", None) or [])
+            or str(social.get("routing_classification") or "")
+            == "pending_social_task_continuation"
+        )
+        if social.get("has_social_input") is False or not has_social_input:
+            logger.info(
+                "social_work skipped non-social turn classification=%s",
+                str(social.get("routing_classification") or "unknown"),
+            )
             return None
 
         from gateway.social_work_orchestrator import (
@@ -10058,6 +10133,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             text,
             routing_classification=str(social.get("routing_classification") or ""),
             requested_actions=social.get("requested_actions") or (),
+            typed_actions=social.get("typed_actions") or (),
             expected_item_count=item_count,
             attachment_count=len(getattr(event, "media_urls", None) or ()),
             normalized_source_type=str(social.get("normalized_source_type") or ""),
@@ -10189,16 +10265,6 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
         acknowledgement = self._social_background_acknowledgement(
             classification, str(social.get("capture_status") or "")
-        )
-        await self._finalize_autonomous_pending(
-            event,
-            {
-                "final_response": acknowledgement,
-                "completed": True,
-                "background_handoff": True,
-                "background_task_id": str(row.get("task_id") or ""),
-                "messages": [],
-            },
         )
         return acknowledgement
 
@@ -11885,6 +11951,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 event, source
             )
             if _background_ack is not None:
+                await self._finalize_autonomous_pending(
+                    event,
+                    {
+                        "final_response": _background_ack,
+                        "completed": True,
+                        "background_handoff": bool(
+                            ((getattr(event, "metadata", None) or {}).get(
+                                "_social_durable_task_id"
+                            ))
+                        ),
+                        "background_task_id": str(
+                            ((getattr(event, "metadata", None) or {}).get(
+                                "_social_durable_task_id"
+                            ))
+                            or ""
+                        ),
+                        "messages": [],
+                    },
+                )
                 return _background_ack
             # Complete, explicit Calendar creates stay on the bounded direct
             # action path. Social ownership/classification has already run;
@@ -13353,48 +13438,69 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _social = ((getattr(event, "metadata", None) or {}).get(
                         "_social_work_context"
                     ) or {})
-                    _store = self._get_social_research_task_store()
-                    _row, _created = await asyncio.to_thread(
-                        _store.enqueue,
-                        session_id=str(session_entry.session_id),
-                        instruction=message_text,
-                        source_event_id=str(_social.get("source_event_id") or ""),
-                        dispatch_event_id=str(_social.get("dispatch_event_id") or ""),
-                        canonical_source_id=str(
-                            _social.get("canonical_source_id") or ""
-                        ),
-                        source_type=str(_social.get("source_type") or ""),
-                        canonical_url=str(_social.get("canonical_url") or ""),
-                        requested_actions=_social.get("requested_actions") or (),
-                        constraints=_social.get("prior_task_constraints") or (),
-                        expected_item_scope="foreground_watchdog_conversion",
-                        capture_status=str(_social.get("capture_status") or ""),
-                        public_evidence_state=str(
-                            _social.get("public_fetch_status") or ""
-                        ),
-                        pending_task_id=str(_social.get("pending_task_id") or ""),
+                    _calendar_mutation = not self._social_watchdog_may_handoff(
+                        _social
                     )
-                    logger.warning(
-                        "social_work foreground_watchdog_handoff task=%s "
-                        "created=%s elapsed=%.1fs api_calls=%s/%s owner=background_worker",
-                        str(_row.get("task_id") or "")[:48],
-                        _created,
-                        _fg_elapsed,
-                        agent_result.get("api_calls"),
-                        _fg_max,
-                    )
-                    agent_result = dict(agent_result)
-                    agent_result["final_response"] = self._social_background_acknowledgement(
-                        ((getattr(event, "metadata", None) or {}).get(
-                            "_social_work_classification"
-                        ) or {}),
-                        str(_social.get("capture_status") or ""),
-                    )
-                    agent_result["completed"] = True
-                    agent_result["background_handoff"] = True
-                    agent_result["background_task_id"] = str(
-                        _row.get("task_id") or ""
-                    )
+                    if _calendar_mutation:
+                        logger.warning(
+                            "social_work foreground_watchdog retained bounded "
+                            "calendar owner elapsed=%.1fs api_calls=%s/%s "
+                            "owner=research_action_agent",
+                            _fg_elapsed,
+                            agent_result.get("api_calls"),
+                            _fg_max,
+                        )
+                        agent_result = dict(agent_result)
+                        agent_result["final_response"] = (
+                            "The bounded Calendar turn did not complete, so I did "
+                            "not transfer or queue the mutation as background work. "
+                            "Please ask me to check the Calendar status before any retry."
+                        )
+                        agent_result["completed"] = True
+                        agent_result["background_handoff"] = False
+                    else:
+                        _store = self._get_social_research_task_store()
+                        _row, _created = await asyncio.to_thread(
+                            _store.enqueue,
+                            session_id=str(session_entry.session_id),
+                            instruction=message_text,
+                            source_event_id=str(_social.get("source_event_id") or ""),
+                            dispatch_event_id=str(_social.get("dispatch_event_id") or ""),
+                            canonical_source_id=str(
+                                _social.get("canonical_source_id") or ""
+                            ),
+                            source_type=str(_social.get("source_type") or ""),
+                            canonical_url=str(_social.get("canonical_url") or ""),
+                            requested_actions=_social.get("requested_actions") or (),
+                            constraints=_social.get("prior_task_constraints") or (),
+                            expected_item_scope="foreground_watchdog_conversion",
+                            capture_status=str(_social.get("capture_status") or ""),
+                            public_evidence_state=str(
+                                _social.get("public_fetch_status") or ""
+                            ),
+                            pending_task_id=str(_social.get("pending_task_id") or ""),
+                        )
+                        logger.warning(
+                            "social_work foreground_watchdog_handoff task=%s "
+                            "created=%s elapsed=%.1fs api_calls=%s/%s owner=background_worker",
+                            str(_row.get("task_id") or "")[:48],
+                            _created,
+                            _fg_elapsed,
+                            agent_result.get("api_calls"),
+                            _fg_max,
+                        )
+                        agent_result = dict(agent_result)
+                        agent_result["final_response"] = self._social_background_acknowledgement(
+                            ((getattr(event, "metadata", None) or {}).get(
+                                "_social_work_classification"
+                            ) or {}),
+                            str(_social.get("capture_status") or ""),
+                        )
+                        agent_result["completed"] = True
+                        agent_result["background_handoff"] = True
+                        agent_result["background_task_id"] = str(
+                            _row.get("task_id") or ""
+                        )
 
             # Stop persistent typing indicator now that the agent is done.
             # Slack AI status is scoped to a thread/workspace, so preserve the

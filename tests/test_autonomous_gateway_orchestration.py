@@ -8,6 +8,86 @@ from pathlib import Path
 from types import SimpleNamespace
 import pytest
 
+
+@pytest.mark.parametrize(
+    "stale_state",
+    ["failed", "completed", "delivery_blocked", "watchdog_converted", "restart_restored", "cron"],
+)
+@pytest.mark.asyncio
+async def test_ordinary_turn_never_inherits_social_work_context(stale_state):
+    from gateway.config import Platform
+    from gateway.platforms.base import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+
+    async def route(event, timeout=20):
+        return {
+            "ownership_contract_version": 1,
+            "response_owner": "normal_agent",
+            "response_owner_claims": ["normal_agent"],
+            "continue_to_agent": True,
+            "dispatch_claimed": True,
+            "dispatch_event_id": f"dispatch-{stale_state}",
+            "meaningful_social_evidence": True,
+            "decision": {
+                "source_event_id": f"source-{stale_state}",
+                "routing_classification": "ordinary_message",
+                "intent": "no_action",
+            },
+            "safe_social_context": {
+                "source_type": "attachment",
+                "capture_status": "capture_failed",
+                "pending_task_id": f"old-{stale_state}",
+                "prior_task_constraints": [stale_state],
+                "evidence_signals": ["pending_task"],
+            },
+        }
+
+    runner._run_autonomous_intake = route
+    text = (
+        "This is not a research task but a generic instruction :)\n\n"
+        "Can you prefix all the messages that you send with Hermes Agent?"
+    )
+    event = MessageEvent(
+        text=text,
+        message_id=f"ordinary-{stale_state}",
+        source=SessionSource(Platform.WHATSAPP, "fixture-chat"),
+    )
+    updated, response, handled = await runner._orchestrate_autonomous_route(event)
+
+    assert handled is False and response is None
+    assert "_social_work_context" not in updated.metadata
+    assert "_social_foreground_budget" not in updated.metadata
+    assert updated.channel_context is None
+    assert updated.metadata["_autonomous_pending_route"]["routing_classification"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_hard_negative_gate_cannot_reach_capture_error_for_plain_text():
+    from gateway.config import Platform
+    from gateway.platforms.base import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    event = MessageEvent(
+        text="Prefix future bot-generated responses with Hermes Agent.",
+        source=SessionSource(Platform.WHATSAPP, "fixture-chat"),
+        metadata={
+            "_social_work_context": {
+                "has_social_input": False,
+                "routing_classification": "unknown",
+                "response_owner": "normal_agent",
+                "capture_status": "capture_failed",
+                "pending_task_id": "stale-task",
+            }
+        },
+    )
+
+    assert await runner._maybe_pre_dispatch_social_work(event, event.source) is None
+
 @pytest.mark.asyncio
 async def test_truly_empty_source_router_owns_one_targeted_response(monkeypatch):
     from gateway.run import GatewayRunner

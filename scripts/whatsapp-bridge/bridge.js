@@ -737,7 +737,7 @@ async function startSocket() {
       }
 
       // Skip empty messages
-      if (!event.body && !event.hasMedia) {
+      if (!event.body && !event.hasMedia && !event.linkPreview) {
         emitDebugEvent({
           stage: 'ignored',
           reason: 'empty',

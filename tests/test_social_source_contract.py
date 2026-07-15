@@ -56,6 +56,24 @@ class Case:
     expected_platform: str = ""
 
 
+def test_typed_calendar_mutation_stays_with_bounded_foreground_owner():
+    result = classify_social_work(
+        "Extract all details and add the event to my calendar; send the invite.",
+        routing_classification="url_plus_actionable_instruction",
+        requested_actions=("extract", "add", "send"),
+        typed_actions=("calendar_create", "attendee_invite"),
+        normalized_source_type="conversation",
+    )
+    assert result.classification == FOREGROUND_BOUNDED
+    assert "bounded_calendar_mutation" in result.reasons
+    assert GatewayRunner._social_watchdog_may_handoff(
+        {"typed_actions": ["calendar_create", "attendee_invite"]}
+    ) is False
+    assert GatewayRunner._social_watchdog_may_handoff(
+        {"typed_actions": ["extract", "summarize"]}
+    ) is True
+
+
 def _items(statuses: tuple[str, ...]):
     return [
         {

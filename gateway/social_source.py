@@ -608,6 +608,21 @@ class SocialPlatformAdapter:
             "creator": creator,
             "site_name": _bounded_text(context.get("site_name") or preview.get("site_name"), 200),
             "thumbnail_present": bool(preview.get("thumbnail_present")),
+            "matched_text": canonicalize_public_url(preview.get("matched_text")),
+            "external_ad_reply_title": _bounded_text(
+                preview.get("external_ad_reply_title"), 300
+            ),
+            "external_ad_reply_body": _bounded_text(
+                preview.get("external_ad_reply_body"), 1200
+            ),
+            "external_ad_reply_source_url": canonicalize_public_url(
+                preview.get("external_ad_reply_source_url")
+            ),
+            "provenance": _bounded_text(preview.get("provenance"), 80),
+            "captured_at": _iso_timestamp(preview.get("captured_at")),
+            "description_is_preview_evidence": bool(
+                preview.get("description_is_preview_evidence")
+            ),
         }
         native_preview = {key: value for key, value in native_preview.items() if value not in {"", False}}
         evidence: list[Mapping[str, Any]] = []
@@ -625,12 +640,24 @@ class SocialPlatformAdapter:
                 "supporting_public_comments": bool(comments),
             }[kind]
             if present:
-                evidence.append({"order": order, "kind": kind})
+                item: dict[str, Any] = {"order": order, "kind": kind}
+                if kind == "native_preview":
+                    preview_provenance = _bounded_text(preview.get("provenance"), 80)
+                    preview_captured_at = _iso_timestamp(preview.get("captured_at"))
+                    if preview_provenance:
+                        item["source"] = preview_provenance
+                    if preview_captured_at:
+                        item["captured_at"] = preview_captured_at
+                evidence.append(item)
         ocr_results = (
             ({"status": _bounded_text(context.get("ocr_status") or preview.get("thumbnail_ocr_status") or "success", 40), "text": ocr_text},)
             if ocr_text else ()
         )
-        received_at = _iso_timestamp(getattr(event, "timestamp", None)) or datetime.now(timezone.utc).isoformat()
+        received_at = (
+            _iso_timestamp(preview.get("captured_at"))
+            or _iso_timestamp(getattr(event, "timestamp", None))
+            or datetime.now(timezone.utc).isoformat()
+        )
         return SocialSource(
             schema_version=SOCIAL_SOURCE_SCHEMA_VERSION,
             platform=self.capabilities.platform,
