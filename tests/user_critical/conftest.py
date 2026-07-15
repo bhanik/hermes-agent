@@ -17,6 +17,14 @@ def load_contract() -> dict:
         return yaml.safe_load(handle)
 
 
+def pytest_configure(config):
+    worker_count = getattr(config.option, "numprocesses", None)
+    if worker_count not in (None, 0):
+        raise pytest.UsageError(
+            "the user-critical release gate must run sequentially with one worker"
+        )
+
+
 @pytest.fixture(autouse=True)
 def _isolate_user_critical_environment(tmp_path, monkeypatch):
     hermes_home = tmp_path / "hermes-home"

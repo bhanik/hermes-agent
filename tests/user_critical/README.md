@@ -27,7 +27,8 @@ memory.
 - The suite never connects to WhatsApp, Calendar, Gmail, Home Assistant,
   external research, or publication endpoints.
 - No test imports production task databases or production user state.
-- `pytest-xdist` is explicitly disabled with `-n 0`; the gate uses one worker.
+- The runner clears inherited pytest options, uses pytest's one-process default,
+  and the harness rejects any requested parallel worker count.
 
 The four obsolete out-of-repository Link Curator assertions are recorded in
 `fixtures/stale_link_curator_assertions_v1.yaml`. They are advisory historical

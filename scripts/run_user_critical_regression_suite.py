@@ -268,8 +268,6 @@ def main() -> int:
             sys.executable,
             "-m",
             "pytest",
-            "-n",
-            "0",
             "-q",
             "tests/user_critical",
             "--disable-warnings",
