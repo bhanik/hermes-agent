@@ -28,14 +28,18 @@ _NEGATIVE_CLAUSE_RE = re.compile(
 )
 
 _CATEGORY_PATTERNS = {
-    "no_calendar": re.compile(r"(?i)\b(?:calendar|calendar\s+event|event\s+invite|invitation)\b"),
+    "no_calendar": re.compile(
+        r"(?i)\b(?:calendar|calendar\s+event|event\s+invite|invitation)\b"
+    ),
     "no_reminder": re.compile(r"(?i)\b(?:remind(?:er|ers|ing)?|reminder)\b"),
     "no_background": re.compile(
         r"(?i)\b(?:background(?:\s+(?:research|task|job))?|research\s+task|"
         r"queue(?:d|ing)?|enqueue(?:d|ing)?)\b"
     ),
     "no_email": re.compile(r"(?i)\b(?:e-?mail|gmail|draft|forward)\b"),
-    "no_publication": re.compile(r"(?i)\b(?:publish|publication|publicly|llmwiki|wiki\s+publication)\b"),
+    "no_publication": re.compile(
+        r"(?i)\b(?:publish|publication|publicly|llmwiki|wiki\s+publication)\b"
+    ),
 }
 
 _EXPLICIT_NO_MUTATION_RE = re.compile(
@@ -46,14 +50,34 @@ _EXPLICIT_NO_MUTATION_RE = re.compile(
 )
 
 _ACTION_BLOCKS = {
-    "no_calendar": {"calendar_create", "attendee_invite", "calendar", "invite", "schedule"},
+    "no_calendar": {
+        "calendar_create",
+        "attendee_invite",
+        "calendar",
+        "invite",
+        "schedule",
+    },
     "no_reminder": {"remind", "reminder", "create_reminder"},
-    "no_background": {"research", "background", "background_research", "queue", "enqueue"},
+    "no_background": {
+        "research",
+        "background",
+        "background_research",
+        "queue",
+        "enqueue",
+    },
     "no_email": {"email", "gmail", "draft", "send_email", "forward"},
     "no_publication": {"publish", "publication", "llmwiki_publish", "wiki_publish"},
     "no_mutation": {
-        "calendar_create", "attendee_invite", "create_reminder", "send_email",
-        "publish", "publication", "save", "delete", "modify", "write",
+        "calendar_create",
+        "attendee_invite",
+        "create_reminder",
+        "send_email",
+        "publish",
+        "publication",
+        "save",
+        "delete",
+        "modify",
+        "write",
     },
 }
 
@@ -113,4 +137,3 @@ def filter_requested_actions(
         if action and action not in blocked and action not in result:
             result.append(action)
     return result
-

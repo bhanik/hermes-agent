@@ -36,7 +36,10 @@ from gateway.public_metadata import (
     extract_public_event_request,
     parse_public_metadata_html,
 )
-from gateway.request_constraints import filter_requested_actions, parse_negative_constraints
+from gateway.request_constraints import (
+    filter_requested_actions,
+    parse_negative_constraints,
+)
 from gateway.run import (
     GatewayRunner,
     _normalize_empty_agent_response,
@@ -394,12 +397,14 @@ EVENT_EXTRACTION_REQUEST = (
 
 
 def _complete_event_metadata(title: str = "Boundary Event") -> PublicMetadata:
-    return PublicMetadata(event=EventFacts(
-        title=title,
-        date="July 18, 2026",
-        time="11:00 AM–8:00 PM",
-        location="Dolly Park, 6201 Lafayette Ave, Newark, CA",
-    ))
+    return PublicMetadata(
+        event=EventFacts(
+            title=title,
+            date="July 18, 2026",
+            time="11:00 AM–8:00 PM",
+            location="Dolly Park, 6201 Lafayette Ave, Newark, CA",
+        )
+    )
 
 
 class CriticalBoundaryAdapter(BasePlatformAdapter):
@@ -703,6 +708,7 @@ def _run_social(workflow_id: str, tmp_path: Path, monkeypatch) -> None:
         assert result.external_requests == 1
         return
     if workflow_id == "UC-215":
+
         class CallbackAdapter:
             _active_sessions = {}
             callback = None
@@ -715,8 +721,8 @@ def _run_social(workflow_id: str, tmp_path: Path, monkeypatch) -> None:
         captures: list[tuple[str, str]] = []
         runner._adapter_for_source = lambda _source: adapter
         runner._session_key_for_source = lambda _source: "fixture-session"
-        runner._capture_public_metadata_source = (
-            lambda url, title: captures.append((url, title)) or True
+        runner._capture_public_metadata_source = lambda url, title: (
+            captures.append((url, title)) or True
         )
         runner._public_metadata_fetcher = lambda _url: PublicFetchResult(
             "accessible", _complete_event_metadata()
@@ -736,8 +742,8 @@ def _run_social(workflow_id: str, tmp_path: Path, monkeypatch) -> None:
         captures: list[tuple[str, str]] = []
         runner._adapter_for_source = lambda _source: adapter
         runner._session_key_for_source = build_session_key
-        runner._capture_public_metadata_source = (
-            lambda url, title: captures.append((url, title)) or True
+        runner._capture_public_metadata_source = lambda url, title: (
+            captures.append((url, title)) or True
         )
         runner._public_metadata_fetcher = lambda _url: PublicFetchResult(
             "accessible", _complete_event_metadata()
@@ -754,14 +760,18 @@ def _run_social(workflow_id: str, tmp_path: Path, monkeypatch) -> None:
         assert adapter.delivery_ledger[0]["success"] is True
         assert len(captures) == 1
         assert adapter.processing[-1] == (
-            "complete", "fixture-boundary-message", ProcessingOutcome.SUCCESS
+            "complete",
+            "fixture-boundary-message",
+            ProcessingOutcome.SUCCESS,
         )
         return
     if workflow_id in {"UC-217", "UC-218"}:
         repo = Path(__file__).resolve().parents[2]
         if workflow_id == "UC-217":
             pattern = "URL-only matchedText"
-            test_file = repo / "scripts/whatsapp-bridge/bridge_preview_regression.test.mjs"
+            test_file = (
+                repo / "scripts/whatsapp-bridge/bridge_preview_regression.test.mjs"
+            )
         else:
             pattern = "forwarded Baileys externalAdReply"
             test_file = repo / "scripts/whatsapp-bridge/bridge.ownership.test.mjs"

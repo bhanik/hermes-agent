@@ -143,16 +143,19 @@ async def test_gateway_fast_path_returns_before_router_or_agent_construction():
     runner = object.__new__(GatewayRunner)
     calls = []
     runner._adapter_for_source = lambda _source: None
-    runner._public_metadata_fetcher = lambda url: calls.append(url) or PublicFetchResult(
-        "accessible",
-        PublicMetadata(
-            event=EventFacts(
-                title="Bounded Event",
-                date="August 1, 2026",
-                time="9:00 AM–10:30 AM",
-                location="Public Hall",
-            )
-        ),
+    runner._public_metadata_fetcher = lambda url: (
+        calls.append(url)
+        or PublicFetchResult(
+            "accessible",
+            PublicMetadata(
+                event=EventFacts(
+                    title="Bounded Event",
+                    date="August 1, 2026",
+                    time="9:00 AM–10:30 AM",
+                    location="Public Hall",
+                )
+            ),
+        )
     )
     event = MessageEvent(
         text=REQUEST,
@@ -163,7 +166,11 @@ async def test_gateway_fast_path_returns_before_router_or_agent_construction():
             user_id="redacted-test-user",
         ),
         message_id="fixture-message-1",
-        metadata={"link_preview": {"canonical_url": "https://www.instagram.com/p/disposable-fixture/"}},
+        metadata={
+            "link_preview": {
+                "canonical_url": "https://www.instagram.com/p/disposable-fixture/"
+            }
+        },
     )
 
     response = await runner._maybe_handle_deterministic_public_event_extraction(event)
@@ -212,8 +219,8 @@ async def test_link_capture_is_registered_after_delivery_and_not_run_inline():
     capture_calls = []
     runner._adapter_for_source = lambda _source: adapter
     runner._session_key_for_source = lambda _source: "fixture-session-key"
-    runner._capture_public_metadata_source = (
-        lambda url, title: capture_calls.append((url, title)) or True
+    runner._capture_public_metadata_source = lambda url, title: (
+        capture_calls.append((url, title)) or True
     )
     runner._public_metadata_fetcher = lambda _url: PublicFetchResult(
         "accessible",
@@ -255,8 +262,8 @@ async def test_fast_path_reaches_outbound_adapter_and_delivery_ledger_once():
     capture_calls = []
     runner._adapter_for_source = lambda _source: adapter
     runner._session_key_for_source = build_session_key
-    runner._capture_public_metadata_source = (
-        lambda url, title: capture_calls.append((url, title)) or True
+    runner._capture_public_metadata_source = lambda url, title: (
+        capture_calls.append((url, title)) or True
     )
     runner._public_metadata_fetcher = lambda _url: PublicFetchResult(
         "accessible",
@@ -336,9 +343,7 @@ def test_ssrf_and_nonstandard_ports_are_rejected_before_transport():
 def test_dns_private_answer_is_rejected_before_transport():
     result = fetch_public_metadata(
         "https://example.com/event",
-        resolver=lambda *_args, **_kwargs: [
-            (2, 1, 6, "", ("10.0.0.5", 443))
-        ],
+        resolver=lambda *_args, **_kwargs: [(2, 1, 6, "", ("10.0.0.5", 443))],
         runner=lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError()),
         curl_path="/usr/bin/curl",
     )
@@ -349,17 +354,14 @@ def test_redirect_is_not_followed_and_is_reported():
     def runner(*_args, **_kwargs):
         return SimpleNamespace(
             stdout=(
-                b"\n__HERMES_PUBLIC_METADATA__302\ttext/html\t"
-                b"http://127.0.0.1/private"
+                b"\n__HERMES_PUBLIC_METADATA__302\ttext/html\thttp://127.0.0.1/private"
             ),
             returncode=0,
         )
 
     result = fetch_public_metadata(
         "https://example.com/event",
-        resolver=lambda *_args, **_kwargs: [
-            (2, 1, 6, "", ("93.184.216.34", 443))
-        ],
+        resolver=lambda *_args, **_kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
         runner=runner,
         curl_path="/usr/bin/curl",
     )

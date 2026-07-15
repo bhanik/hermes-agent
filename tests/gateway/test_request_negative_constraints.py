@@ -28,15 +28,20 @@ def test_event_extraction_prohibitions_are_structured_and_monotonic():
         "no_mutation": False,
     }
     assert constraint_labels(constraints) == [
-        "no_calendar", "no_reminder", "no_background"
+        "no_calendar",
+        "no_reminder",
+        "no_background",
     ]
     assert filter_requested_actions(
         ["extract", "research", "calendar_create", "create_reminder"],
         constraints,
     ) == ["extract"]
-    assert merge_negative_constraints(
-        constraints, {"no_email": True, "no_background": False}
-    )["no_background"] is True
+    assert (
+        merge_negative_constraints(
+            constraints, {"no_email": True, "no_background": False}
+        )["no_background"]
+        is True
+    )
 
 
 def test_positive_actions_are_not_negated_by_unrelated_prose():
@@ -65,12 +70,10 @@ def test_publication_and_email_prohibitions_are_scoped():
 
 
 def test_no_background_disables_watchdog_handoff():
-    assert not GatewayRunner._social_watchdog_may_handoff(
-        {
-            "typed_actions": ["research"],
-            "negative_constraints": {"no_background": True},
-        }
-    )
+    assert not GatewayRunner._social_watchdog_may_handoff({
+        "typed_actions": ["research"],
+        "negative_constraints": {"no_background": True},
+    })
 
 
 @pytest.mark.asyncio
@@ -94,7 +97,10 @@ async def test_router_handoff_cannot_reintroduce_negated_actions():
             "canonical_url": "https://www.instagram.com/p/disposable-fixture/",
             "source_type": "instagram_post",
             "requested_actions": [
-                "extract", "research", "calendar_create", "create_reminder"
+                "extract",
+                "research",
+                "calendar_create",
+                "create_reminder",
             ],
             "typed_actions": ["research", "calendar_create"],
             "evidence_signals": ["url"],
@@ -130,7 +136,9 @@ async def test_router_handoff_cannot_reintroduce_negated_actions():
     assert social["negative_constraints"]["no_reminder"]
     assert social["negative_constraints"]["no_background"]
     assert set(social["prior_task_constraints"]) >= {
-        "no_calendar", "no_reminder", "no_background"
+        "no_calendar",
+        "no_reminder",
+        "no_background",
     }
 
 
@@ -164,5 +172,8 @@ async def test_direct_calendar_seam_honors_structured_mutation_prohibition():
 
     assert handled
     runner._send_direct_calendar_text.assert_awaited_once()
-    assert "did not create or modify" in runner._send_direct_calendar_text.await_args.args[1]
+    assert (
+        "did not create or modify"
+        in runner._send_direct_calendar_text.await_args.args[1]
+    )
     assert not hasattr(runner, "async_session_store")

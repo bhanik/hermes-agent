@@ -39,7 +39,8 @@ class EventFacts:
 
     def missing(self) -> tuple[str, ...]:
         return tuple(
-            name for name in ("title", "date", "time", "location")
+            name
+            for name in ("title", "date", "time", "location")
             if not getattr(self, name)
         )
 
@@ -88,7 +89,12 @@ def canonical_public_url(value: Any) -> str:
     except ValueError:
         return ""
     host = (parsed.hostname or "").rstrip(".").casefold()
-    if parsed.scheme not in {"http", "https"} or not host or parsed.username or parsed.password:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not host
+        or parsed.username
+        or parsed.password
+    ):
         return ""
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return ""
@@ -159,8 +165,7 @@ class _MetadataParser(HTMLParser):
         if self._in_title and sum(map(len, self.title_parts)) < 2048:
             self.title_parts.append(data)
         if self._in_json_ld and (
-            sum(map(len, self.json_ld_documents))
-            + sum(map(len, self._json_ld_parts))
+            sum(map(len, self.json_ld_documents)) + sum(map(len, self._json_ld_parts))
             < MAX_JSON_LD_CHARS
         ):
             self._json_ld_parts.append(data)
@@ -204,7 +209,12 @@ def _location_text(value: Any) -> str:
     if isinstance(address, Mapping):
         address_text = ", ".join(
             _bounded_text(address.get(key), 160)
-            for key in ("streetAddress", "addressLocality", "addressRegion", "postalCode")
+            for key in (
+                "streetAddress",
+                "addressLocality",
+                "addressRegion",
+                "postalCode",
+            )
             if _bounded_text(address.get(key), 160)
         )
     else:
@@ -229,7 +239,8 @@ def _event_from_json_ld(documents: list[str]) -> EventFacts:
             date, start_time = _format_date_time(value.get("startDate"))
             _, end_time = _format_date_time(value.get("endDate"))
             time_text = (
-                f"{start_time}–{end_time}" if start_time and end_time
+                f"{start_time}–{end_time}"
+                if start_time and end_time
                 else start_time or end_time
             )
             return EventFacts(
@@ -249,9 +260,7 @@ _TIME_RANGE_RE = re.compile(
     r"(?i)\b(\d{1,2}(?::\d{2})?\s*(?:AM|PM))\s*(?:[–—-]|to)\s*"
     r"(\d{1,2}(?::\d{2})?\s*(?:AM|PM))\b"
 )
-_LOCATION_RE = re.compile(
-    r"(?i)\b(?:location|where|venue)\s*[:\-]\s*([^\n|;]{3,500})"
-)
+_LOCATION_RE = re.compile(r"(?i)\b(?:location|where|venue)\s*[:\-]\s*([^\n|;]{3,500})")
 
 
 def _event_from_text(title: str, description: str) -> EventFacts:
@@ -264,24 +273,33 @@ def _event_from_text(title: str, description: str) -> EventFacts:
         date=_bounded_text(date_match.group(1), 80) if date_match else "",
         time=(
             f"{_bounded_text(time_match.group(1), 40)}–{_bounded_text(time_match.group(2), 40)}"
-            if time_match else ""
+            if time_match
+            else ""
         ),
         location=_bounded_text(location_match.group(1), 500) if location_match else "",
     )
 
 
-def parse_public_metadata_html(raw_html: str | bytes, source_url: str) -> PublicMetadata:
-    raw = raw_html[:MAX_HTML_BYTES] if isinstance(raw_html, bytes) else str(raw_html)[:MAX_HTML_BYTES]
+def parse_public_metadata_html(
+    raw_html: str | bytes, source_url: str
+) -> PublicMetadata:
+    raw = (
+        raw_html[:MAX_HTML_BYTES]
+        if isinstance(raw_html, bytes)
+        else str(raw_html)[:MAX_HTML_BYTES]
+    )
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
     parser = _MetadataParser()
     parser.feed(text)
     title = _bounded_text(
-        parser.meta.get("og:title") or parser.meta.get("twitter:title")
+        parser.meta.get("og:title")
+        or parser.meta.get("twitter:title")
         or " ".join(parser.title_parts),
         300,
     )
     description = _bounded_text(
-        parser.meta.get("og:description") or parser.meta.get("twitter:description")
+        parser.meta.get("og:description")
+        or parser.meta.get("twitter:description")
         or parser.meta.get("description"),
         2000,
     )
@@ -343,19 +361,30 @@ def fetch_public_metadata(
     remaining = max(0.2, deadline - time.monotonic())
     address = addresses[0]
     resolve_address = f"[{address}]" if ":" in address else address
-    escaped = canonical.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+    escaped = (
+        canonical
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "")
+        .replace("\n", "")
+    )
     marker = "__HERMES_PUBLIC_METADATA__"
-    config = "\n".join((
-        "silent", "show-error", f'max-time = "{remaining:.3f}"',
-        f'connect-timeout = "{min(2.0, remaining):.3f}"',
-        f'max-filesize = "{max(1, min(int(max_bytes), MAX_HTML_BYTES))}"',
-        f'proto = "={parsed.scheme}"',
-        'user-agent = "Mozilla/5.0 HermesPublicMetadata/1.0"',
-        'header = "Accept: text/html,application/xhtml+xml;q=0.9"',
-        f'resolve = "{parsed.hostname}:{port}:{resolve_address}"',
-        f'url = "{escaped}"',
-        f'write-out = "\\n{marker}%{{http_code}}\\t%{{content_type}}\\t%{{redirect_url}}"',
-    )) + "\n"
+    config = (
+        "\n".join((
+            "silent",
+            "show-error",
+            f'max-time = "{remaining:.3f}"',
+            f'connect-timeout = "{min(2.0, remaining):.3f}"',
+            f'max-filesize = "{max(1, min(int(max_bytes), MAX_HTML_BYTES))}"',
+            f'proto = "={parsed.scheme}"',
+            'user-agent = "Mozilla/5.0 HermesPublicMetadata/1.0"',
+            'header = "Accept: text/html,application/xhtml+xml;q=0.9"',
+            f'resolve = "{parsed.hostname}:{port}:{resolve_address}"',
+            f'url = "{escaped}"',
+            f'write-out = "\\n{marker}%{{http_code}}\\t%{{content_type}}\\t%{{redirect_url}}"',
+        ))
+        + "\n"
+    )
     try:
         completed = runner(
             [curl, "--disable", "--config", "-"],
@@ -374,7 +403,9 @@ def fetch_public_metadata(
     )
     elapsed_ms = int((time.monotonic() - started) * 1000)
     if not separator:
-        return PublicFetchResult("unavailable", elapsed_ms=elapsed_ms, detail="missing_status")
+        return PublicFetchResult(
+            "unavailable", elapsed_ms=elapsed_ms, detail="missing_status"
+        )
     status_raw, _, remainder = trailer.partition(b"\t")
     content_type_raw, _, redirect_raw = remainder.partition(b"\t")
     status = int(status_raw[:3]) if status_raw[:3].isdigit() else 0
@@ -386,10 +417,14 @@ def fetch_public_metadata(
         detail = "response_too_large" if len(body) >= max_bytes else "http_unavailable"
         return PublicFetchResult("unavailable", elapsed_ms=elapsed_ms, detail=detail)
     content_type = content_type_raw.decode("utf-8", "replace").casefold()
-    if content_type and not any(value in content_type for value in ("text/html", "application/xhtml+xml")):
+    if content_type and not any(
+        value in content_type for value in ("text/html", "application/xhtml+xml")
+    ):
         return PublicFetchResult("unsupported_content_type", elapsed_ms=elapsed_ms)
     if len(body) > max_bytes:
-        return PublicFetchResult("unavailable", elapsed_ms=elapsed_ms, detail="response_too_large")
+        return PublicFetchResult(
+            "unavailable", elapsed_ms=elapsed_ms, detail="response_too_large"
+        )
     return PublicFetchResult(
         "accessible",
         metadata=parse_public_metadata_html(body, canonical),
@@ -404,13 +439,20 @@ def is_explicit_event_fact_extraction(text: Any) -> bool:
     without_url = _URL_RE.sub(" ", value)
     return bool(
         re.search(r"(?i)\b(?:extract|identify|give|find|tell)\b", without_url)
-        and all(re.search(rf"(?i)\b{field}\b", without_url) for field in ("title", "date", "time", "location"))
+        and all(
+            re.search(rf"(?i)\b{field}\b", without_url)
+            for field in ("title", "date", "time", "location")
+        )
     )
 
 
-def _metadata_from_preview(preview: Mapping[str, Any] | None, url: str) -> PublicMetadata:
+def _metadata_from_preview(
+    preview: Mapping[str, Any] | None, url: str
+) -> PublicMetadata:
     value = preview if isinstance(preview, Mapping) else {}
-    title = _bounded_text(value.get("title") or value.get("external_ad_reply_title"), 300)
+    title = _bounded_text(
+        value.get("title") or value.get("external_ad_reply_title"), 300
+    )
     description = _bounded_text(
         value.get("description") or value.get("external_ad_reply_body"), 2000
     )
@@ -488,7 +530,9 @@ def extract_public_event_request(
         True,
         response + _constraint_suffix(text),
         facts=facts,
-        evidence_source="public_metadata" if not facts.missing() else "partial_bounded_evidence",
+        evidence_source="public_metadata"
+        if not facts.missing()
+        else "partial_bounded_evidence",
         fetch_status=fetched.status,
         external_requests=1,
     )
