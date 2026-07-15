@@ -458,10 +458,15 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
     if _gateway_surface_passes_raw_text(platform):
         return text
 
-    # Cancellation metadata, not assistant prose. ACP/TUI already suppress
-    # this sentinel; chat surfaces should too (#7921).
+    # Cancellation metadata, not assistant prose.  A messaging turn may not
+    # end in silence merely because this was its only terminal text.  Local
+    # diagnostic surfaces retain the raw sentinel above; human chat surfaces
+    # receive a stable, non-sensitive failure instead.
     if str(text).strip().startswith(INTERRUPT_WAITING_FOR_MODEL_PREFIX):
-        return ""
+        return (
+            "⚠️ Processing was interrupted before a final answer was ready. "
+            "Please try again."
+        )
 
     redacted = _redact_gateway_user_facing_secrets(str(text))
     if _looks_like_gateway_provider_error(redacted):
@@ -2670,10 +2675,16 @@ def _normalize_empty_agent_response(
                 "⚠️ Your message was interrupted before processing started "
                 "(likely by a recent /stop). Please send it again."
             )
-        return response
+        return (
+            "⚠️ Processing was interrupted before a final answer was ready. "
+            "Please try again."
+        )
     if api_calls > 0:
         if _is_gateway_hidden_reasoning_incomplete_turn(agent_result):
-            return ""
+            return (
+                "⚠️ Processing stopped before a user-visible answer was ready. "
+                "Please try again."
+            )
         if agent_result.get("partial"):
             err = agent_result.get("error", "processing incomplete")
             return f"⚠️ Processing stopped: {str(err)[:200]}. Try again."
@@ -9325,6 +9336,38 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             else "unknown"
         )
         safe_social_context = self._safe_autonomous_social_context(route)
+        from gateway.request_constraints import (
+            constraint_labels,
+            filter_requested_actions,
+            merge_negative_constraints,
+            parse_negative_constraints,
+        )
+
+        negative_constraints = merge_negative_constraints(
+            route.get("negative_constraints")
+            if isinstance(route.get("negative_constraints"), dict)
+            else None,
+            safe_social_context.get("negative_constraints")
+            if isinstance(safe_social_context.get("negative_constraints"), dict)
+            else None,
+            parse_negative_constraints(getattr(event, "text", "")),
+        )
+        safe_social_context["negative_constraints"] = negative_constraints
+        safe_social_context["requested_actions"] = filter_requested_actions(
+            safe_social_context.get("requested_actions") or (),
+            negative_constraints,
+        )
+        safe_social_context["typed_actions"] = filter_requested_actions(
+            safe_social_context.get("typed_actions") or (),
+            negative_constraints,
+        )
+        prior_constraints = list(
+            safe_social_context.get("prior_task_constraints") or ()
+        )
+        for label in constraint_labels(negative_constraints):
+            if label not in prior_constraints:
+                prior_constraints.append(label)
+        safe_social_context["prior_task_constraints"] = prior_constraints[:24]
         from gateway.social_source import normalize_social_source
 
         canonical_social_source = normalize_social_source(event, safe_social_context)
@@ -9512,6 +9555,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "completed_actions": completed,
                 "failed_actions": failed,
                 "research_policy": research_policy,
+                "negative_constraints": negative_constraints,
                 "instruction": (
                     f"You are the sole user-visible response owner for this turn ({response_owner}). "
                     "Answer the question or complete the requested research/action exactly once. "
@@ -9528,6 +9572,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "use the existing durable approved delivery path, carry source_event_id and dispatch_event_id into the job, "
                     "and idempotently update the pending task by dispatch_event_id before its single final delivery; "
                     "do not claim publication before success. "
+                    "Negative constraints are monotonic: do not perform, queue, or "
+                    "delegate any action whose no_* flag is true. "
                     "If publication succeeds, state explicitly which qualifying recommendations were saved; "
                     "otherwise state the exact unresolved evidence or queued status. "
                     + blocked_fallback_instruction +
@@ -9579,6 +9625,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "prior_task_constraints": list(
                     safe_social_context.get("prior_task_constraints") or []
                 )[:24],
+                "negative_constraints": negative_constraints,
                 "has_social_input": has_actual_social_input,
             }
             if route.get("dispatch_claimed") and route.get("dispatch_event_id"):
@@ -9666,16 +9713,37 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             local_tz = datetime.now().astimezone().tzinfo
             timezone_name = str(getattr(local_tz, "key", None) or "UTC")
         text = str(getattr(event, "text", "") or "")
-        if (
-            parse_direct_calendar_request(text, default_timezone=timezone_name) is None
-            and not is_calendar_status_query(text)
-        ):
+        request = parse_direct_calendar_request(text, default_timezone=timezone_name)
+        status_query = is_calendar_status_query(text)
+        if request is None and not status_query:
             return False
 
-        session_entry = await self.async_session_store.get_or_create_session(source)
         metadata = dict(getattr(event, "metadata", None) or {})
         social = metadata.get("_social_work_context")
         social = social if isinstance(social, dict) else {}
+        from gateway.request_constraints import (
+            merge_negative_constraints,
+            parse_negative_constraints,
+        )
+        negative_constraints = merge_negative_constraints(
+            social.get("negative_constraints")
+            if isinstance(social.get("negative_constraints"), dict)
+            else None,
+            parse_negative_constraints(text),
+        )
+        if request is not None and not status_query and (
+            negative_constraints.get("no_calendar")
+            or negative_constraints.get("no_mutation")
+        ):
+            await self._send_direct_calendar_text(
+                source,
+                "I did not create or modify a Calendar event because your "
+                "request explicitly prohibited that mutation.",
+                reply_to_message_id=self._reply_anchor_for_event(event),
+            )
+            return True
+
+        session_entry = await self.async_session_store.get_or_create_session(source)
         pending = metadata.get("_autonomous_pending_route")
         pending = pending if isinstance(pending, dict) else {}
         source_event_id = str(
@@ -10016,6 +10084,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """Keep bounded external mutations with their sole foreground owner."""
         if not isinstance(social, dict):
             return False
+        negative_constraints = social.get("negative_constraints")
+        if (
+            isinstance(negative_constraints, dict)
+            and negative_constraints.get("no_background")
+        ):
+            return False
         typed_actions = {
             str(value).casefold() for value in (social.get("typed_actions") or ())
         }
@@ -10199,6 +10273,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return None
         if classification.classification != BACKGROUND_REQUIRED:
             return None
+        negative_constraints = social.get("negative_constraints")
+        if (
+            isinstance(negative_constraints, dict)
+            and negative_constraints.get("no_background")
+        ):
+            logger.info(
+                "social_work safe_deferral background_prohibited normal_agent_dispatch=0"
+            )
+            return (
+                "This request needs more work than the bounded foreground path "
+                "can safely complete, and you asked me not to create a background "
+                "task. I did not queue one. Please narrow the request or provide "
+                "the missing source text."
+            )
 
         delivery_identity, resolved_source, identity_error = (
             await self._validated_social_delivery_identity(source, social)
@@ -10587,6 +10675,147 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             raise
         except Exception as exc:
             logger.warning("autonomous pending completion update failed non-fatally: %s", exc)
+
+    async def _maybe_handle_deterministic_public_event_extraction(
+        self,
+        event: MessageEvent,
+    ) -> Optional[str]:
+        """Answer one explicit event-fact request without constructing an agent.
+
+        Eligibility is intentionally exact: one public URL plus an explicit
+        request for title, date, time, and location.  Native preview evidence is
+        used first; at most one DNS-pinned public HTML request is allowed next.
+        Returning ``None`` means the ordinary ownership pipeline remains in
+        charge.  A non-None result is always a visible terminal outcome.
+        """
+        from gateway.public_metadata import (
+            extract_public_event_request,
+            fetch_public_metadata,
+            is_explicit_event_fact_extraction,
+        )
+
+        text = str(getattr(event, "text", "") or "")
+        if not is_explicit_event_fact_extraction(text):
+            return None
+        metadata = dict(getattr(event, "metadata", None) or {})
+        preview = metadata.get("link_preview")
+        fetcher = getattr(self, "_public_metadata_fetcher", fetch_public_metadata)
+        started = time.monotonic()
+        try:
+            result = await asyncio.to_thread(
+                extract_public_event_request,
+                text,
+                preview if isinstance(preview, dict) else None,
+                fetcher=fetcher,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "public_metadata_fast_path failed safely",
+                exc_info=True,
+            )
+            return (
+                "I couldn’t complete the bounded public metadata check. "
+                "I did not create or queue anything. Please send the caption "
+                "or a screenshot with the event details."
+            )
+        if not result.handled:
+            return None
+        logger.info(
+            "public_metadata_fast_path handled=1 evidence=%s fetch_status=%s "
+            "external_requests=%d model_calls=0 tool_calls=0 elapsed_ms=%d",
+            result.evidence_source or "none",
+            result.fetch_status,
+            result.external_requests,
+            int((time.monotonic() - started) * 1000),
+        )
+        self._defer_public_metadata_capture_after_delivery(event, result)
+        return result.response
+
+    def _defer_public_metadata_capture_after_delivery(
+        self,
+        event: MessageEvent,
+        extraction_result: Any,
+    ) -> None:
+        """Preserve idempotent Link Curator capture without delaying the reply."""
+        from gateway.public_metadata import canonical_public_url
+
+        match = re.search(
+            r"https?://[^\s)\]>\"']+",
+            str(getattr(event, "text", "") or ""),
+            re.I,
+        )
+        url = canonical_public_url(match.group(0) if match else "")
+        if not url:
+            return
+        adapter = self._adapter_for_source(event.source)
+        if adapter is None or not hasattr(adapter, "register_post_delivery_callback"):
+            logger.warning(
+                "public_metadata_fast_path capture_deferred=0 reason=no_post_delivery_boundary"
+            )
+            return
+        try:
+            session_key = self._session_key_for_source(event.source)
+        except Exception:
+            session_key = None
+        if not session_key:
+            logger.warning(
+                "public_metadata_fast_path capture_deferred=0 reason=no_session_key"
+            )
+            return
+        title = str(getattr(getattr(extraction_result, "facts", None), "title", ""))[:300]
+
+        async def capture() -> None:
+            try:
+                captured = await asyncio.to_thread(
+                    self._capture_public_metadata_source,
+                    url,
+                    title,
+                )
+                logger.info(
+                    "public_metadata_fast_path post_delivery_capture=%s",
+                    "complete_or_existing" if captured else "unavailable",
+                )
+            except Exception:
+                logger.warning(
+                    "public_metadata_fast_path post-delivery capture failed non-fatally",
+                    exc_info=True,
+                )
+
+        try:
+            active = getattr(adapter, "_active_sessions", {}).get(session_key)
+            generation = getattr(active, "_hermes_run_generation", None)
+            adapter.register_post_delivery_callback(
+                session_key,
+                capture,
+                generation=generation,
+            )
+        except Exception:
+            logger.warning(
+                "public_metadata_fast_path capture callback registration failed",
+                exc_info=True,
+            )
+
+    @staticmethod
+    def _capture_public_metadata_source(url: str, title: str) -> bool:
+        """Invoke the existing idempotent Link Curator capture adapter."""
+        script = Path("/home/bhanik/.hermes/scripts/link-curator-save.sh")
+        if not script.is_file():
+            return False
+        try:
+            completed = subprocess.run(
+                [str(script), str(url), str(title or "Public event")[:300], "web"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return completed.returncode == 0
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
@@ -11981,6 +12210,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if self._should_send_telegram_lobby_reminder(source):
                 return self._telegram_topic_root_lobby_message()
             return None
+
+        # An exact, read-only event-fact request needs neither the broad social
+        # router nor an AIAgent.  This deterministic seam is deliberately after
+        # authorization/commands/LifeOps and before Autonomous Intake so it
+        # cannot bypass access control or claim unrelated URL requests.
+        if not command and not is_internal:
+            _public_event_response = (
+                await self._maybe_handle_deterministic_public_event_extraction(event)
+            )
+            if _public_event_response is not None:
+                return _public_event_response
 
         # Canonical orchestrator: after LifeOps has declined, route exactly once
         # and never run a concurrent autonomous mutator beside the normal agent.

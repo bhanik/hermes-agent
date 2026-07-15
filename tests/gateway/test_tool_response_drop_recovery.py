@@ -292,11 +292,8 @@ class TestPostStopInterruptSwallow:
         assert response != "", "A turn killed before doing any work must not be silent"
         assert "send it again" in response.lower()
 
-    def test_interrupted_after_work_stays_silent(self):
-        """Interrupted mid-work → this is the drain of a run the user
-        deliberately stopped/steered; its silence is intentional (any
-        queued/interrupting message is delivered by the recursive drain
-        inside _run_agent)."""
+    def test_interrupted_after_work_has_visible_terminal_outcome(self):
+        """An accepted foreground turn cannot rely on an implicit drain for UX."""
         from gateway.run import _normalize_empty_agent_response
 
         agent_result = {
@@ -308,7 +305,8 @@ class TestPostStopInterruptSwallow:
 
         response = _normalize_empty_agent_response(agent_result, "", history_len=10)
 
-        assert response == ""
+        assert response
+        assert "interrupted" in response.lower()
 
     def test_uninterrupted_zero_api_calls_surfaces_retry_hint(self):
         """No interrupt and no work — #31884 (landed after this PR was

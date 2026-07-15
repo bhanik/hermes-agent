@@ -347,8 +347,8 @@ class TestGatewaySurfacesNullResponse:
         assert response != "", "Null response with api_calls>0 must be surfaced"
         assert "nonexistent_tool" in response
 
-    def test_interrupted_response_stays_empty(self):
-        """Interrupted agent → response stays empty (platform handles UX)."""
+    def test_interrupted_response_after_work_is_visible(self):
+        """A terminal interrupted turn must not disappear from chat."""
         from gateway.run import _normalize_empty_agent_response
 
         agent_result = {
@@ -363,7 +363,8 @@ class TestGatewaySurfacesNullResponse:
             agent_result, response, history_len=10,
         )
 
-        assert response == "", "Interrupted turns should not get synthetic responses"
+        assert response != "", "Accepted foreground turns must not end in silence"
+        assert "interrupted" in response.lower()
 
     def test_failed_context_overflow(self):
         """Agent failed with context overflow → specific guidance message."""

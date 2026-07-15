@@ -121,7 +121,7 @@ def _make_event() -> MessageEvent:
     )
 
 
-def test_incomplete_codex_warning_is_not_surfaced_as_chat_text():
+def test_incomplete_codex_warning_is_replaced_with_visible_safe_text():
     agent_result = _make_incomplete_result()
 
     # Mirror the gateway pipeline: the hidden-turn detector blanks the
@@ -136,7 +136,8 @@ def test_incomplete_codex_warning_is_not_surfaced_as_chat_text():
         history_len=4,
     )
 
-    assert response == ""
+    assert response
+    assert "user-visible answer" in response
 
 
 def test_real_answer_alongside_incomplete_error_is_never_suppressed():
@@ -157,7 +158,7 @@ def test_interrupted_or_failed_turns_are_not_classified_hidden():
 
 
 @pytest.mark.asyncio
-async def test_incomplete_codex_turn_stays_out_of_slack_transcript(monkeypatch, tmp_path):
+async def test_incomplete_codex_turn_delivers_safe_failure_to_slack(monkeypatch, tmp_path):
     adapter = CaptureSlackAdapter()
     runner = _make_runner(adapter)
 
@@ -175,13 +176,16 @@ async def test_incomplete_codex_turn_stays_out_of_slack_transcript(monkeypatch, 
     event = _make_event()
     await adapter._process_message_background(event, build_session_key(event.source))
 
-    assert adapter.sent == []
+    assert len(adapter.sent) == 1
+    assert "user-visible answer" in adapter.sent[0]["content"]
     assert runner.session_store.update_session.called
 
     transcript_roles = [
         call.args[1]["role"]
         for call in runner.session_store.append_to_transcript.call_args_list
     ]
+    # The safe transport failure is delivered, but it is not model content and
+    # must not be written back into the conversational assistant transcript.
     assert transcript_roles == ["session_meta", "user"]
     assert runner.session_store.append_to_transcript.call_args_list[1].args[1]["content"] == "hello"
     assert adapter.processing_hooks == [

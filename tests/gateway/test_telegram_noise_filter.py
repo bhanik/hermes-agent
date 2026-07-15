@@ -145,11 +145,13 @@ def test_chat_gateways_keep_normal_answers(platform):
 
 
 @pytest.mark.parametrize("platform", CHAT_PLATFORMS)
-def test_chat_gateways_drop_interrupt_sentinel(platform):
-    """The interrupt-while-waiting sentinel is metadata, not a reply (#7921)."""
+def test_chat_gateways_replace_interrupt_sentinel_with_visible_failure(platform):
+    """Internal interruption metadata cannot become the only reply or silence."""
     sentinel = "Operation interrupted: waiting for model response (1.7s elapsed)."
 
-    assert _sanitize_gateway_final_response(platform, sentinel) == ""
+    sanitized = _sanitize_gateway_final_response(platform, sentinel)
+    assert sanitized
+    assert "interrupted" in sanitized.lower()
     assert _sanitize_gateway_final_response("local", sentinel) == sentinel
 
 
