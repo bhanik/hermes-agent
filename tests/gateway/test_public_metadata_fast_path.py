@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,17 @@ REQUEST = (
     "time and location from this post. Do not create a calendar event, reminder "
     "or background research task."
 )
+
+
+@pytest.fixture(autouse=True)
+def _keep_isolated_fakes_synchronous(monkeypatch):
+    async def inline_to_thread(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    # These boundary tests deliberately use synchronous fake fetch/capture
+    # adapters. Run their off-loop callbacks inline so the tests exercise the
+    # contract without relying on executor lifecycle timing.
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
 
 
 class FastPathBoundaryAdapter(BasePlatformAdapter):
