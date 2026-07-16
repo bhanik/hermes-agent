@@ -1,0 +1,18 @@
+{
+  "schema_version": "hermes.fixture_derivative_transformation.v1",
+  "classification": "PRODUCTION_SHAPED_REDACTED_DERIVATIVE",
+  "derivative_fixture_sha256": "fc35ca85a85a9c2de6e68a78683ebe8f04871f51d8d4e3d794975dbdfca24cbf",
+  "source_retention": "exact reviewed fixture retained only in local mode-0600 release evidence",
+  "source_values_in_manifest": false,
+  "source_hashes_in_manifest": false,
+  "transformations": [
+    {"category": "public_source_url", "action": "replaced_with_non-origin_fixture-only URL while preserving supported-source path and two-parameter canonicalization shape"},
+    {"category": "message_and_participant_identifiers", "action": "replaced_with deterministic typed fixture placeholders"},
+    {"category": "display_name", "action": "replaced_with deterministic fixture placeholder"},
+    {"category": "timestamps", "action": "replaced_with deterministic fixed fixture timestamps while preserving numeric and ISO types"},
+    {"category": "binary_digests", "action": "replaced with deterministic fixture-only digest labels while preserving redacted-binary structure and byte lengths"},
+    {"category": "capture_nonce_and_origin_version", "action": "replaced with fixture-only labels"}
+  ],
+  "mapping_policy": "Only field categories and replacement classes are recorded; original values and hashes are intentionally omitted.",
+  "behavioral_requirement": "The local exact fixture and repository derivative must produce equal normalized UC-209 behavior signatures."
+}

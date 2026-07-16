@@ -1,0 +1,27 @@
+{
+  "schema_version": "hermes.repository_safe_redacted_derivative.v1",
+  "fixture_id": "whatsapp_baileys_uc209_redacted_derivative_v1",
+  "decision": "approved_repository_safe_derivative",
+  "classification": "PRODUCTION_SHAPED_REDACTED_DERIVATIVE",
+  "derivative_fixture_sha256": "fc35ca85a85a9c2de6e68a78683ebe8f04871f51d8d4e3d794975dbdfca24cbf",
+  "production_shaped": false,
+  "synthetic": true,
+  "derived_from_reviewed_production_shaped_capture": true,
+  "source_capture_sha256_omitted": true,
+  "source_redaction_audit_sha256_omitted": true,
+  "exact_origin_values_omitted": true,
+  "origin_integration": "whatsapp_baileys",
+  "origin_schema": "Baileys messages.upsert notify payload",
+  "review": {
+    "raw_media_absent": true,
+    "cleartext_display_name_absent": true,
+    "private_identifiers_absent": true,
+    "credentials_tokens_cookies_absent": true,
+    "opaque_media_locators_absent": true,
+    "exact_input_url_absent": true,
+    "real_origin_hashes_absent": true,
+    "canonicalization_relationship_preserved": true,
+    "wrapper_and_field_shape_preserved": true
+  },
+  "evidence_rule": "This derivative is not a production-shaped replay. Activation additionally requires the separately retained local exact reviewed fixture to pass the same UC-209 boundary replay."
+}

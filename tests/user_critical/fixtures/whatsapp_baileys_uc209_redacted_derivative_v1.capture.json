@@ -1,0 +1,96 @@
+{
+  "fixture_metadata": {
+    "classification": "PRODUCTION_SHAPED_REDACTED_DERIVATIVE",
+    "integration": "whatsapp_baileys",
+    "library_version": "DERIVATIVE_FIXTURE_VERSION",
+    "captured_at": "2000-01-01T00:00:00.000Z",
+    "authorized_input_url": "https://www.instagram.com/p/PRODUCTION_SHAPED_REDACTED_DERIVATIVE/?utm_source=fixture_only&ref=fixture_only",
+    "canonical_url": "https://www.instagram.com/p/PRODUCTION_SHAPED_REDACTED_DERIVATIVE/",
+    "authorization_scope": "repository_fixture_only_no_live_origin",
+    "authorized_url_relationship": {
+      "canonical_derived_from_authorized_input": true,
+      "canonicalization": "remove_tracking_query_parameters_and_fragment",
+      "query_parameters_removed": 2
+    },
+    "wrapper_shape_preserved": true,
+    "raw_media_persisted": false,
+    "authorization_nonce_sha256": "[FIXTURE_ONLY_DIGEST:authorization_nonce]"
+  },
+  "payload": {
+    "messages": [
+      {
+        "key": {
+          "remoteJid": "[FIXTURE_IDENTIFIER:remote_primary]",
+          "remoteJidAlt": "[FIXTURE_IDENTIFIER:remote_alternate]",
+          "remoteJidUsername": "[REDACTED_UNDEFINED]",
+          "fromMe": false,
+          "id": "[FIXTURE_MESSAGE_ID:uc209_derivative]",
+          "participant": "[FIXTURE_IDENTIFIER:participant]",
+          "participantAlt": "[REDACTED_UNDEFINED]",
+          "participantUsername": "[REDACTED_UNDEFINED]",
+          "addressingMode": "lid"
+        },
+        "category": "[REDACTED_UNDEFINED]",
+        "messageTimestamp": 946684800,
+        "pushName": "[FIXTURE_DISPLAY_NAME:redacted]",
+        "broadcast": false,
+        "message": {
+          "extendedTextMessage": {
+            "endCardTiles": [],
+            "text": "https://www.instagram.com/p/PRODUCTION_SHAPED_REDACTED_DERIVATIVE/ Extract the title, date, time and location. Do not create a calendar\n  event, reminder or background task.",
+            "matchedText": "https://www.instagram.com/p/PRODUCTION_SHAPED_REDACTED_DERIVATIVE/",
+            "description": "https://www.instagram.com/p/PRODUCTION_SHAPED_REDACTED_DERIVATIVE/",
+            "title": "www.instagram.com",
+            "previewType": 0,
+            "contextInfo": {
+              "mentionedJid": [],
+              "groupMentions": [],
+              "statusAttributions": [],
+              "disappearingMode": {
+                "initiator": 0,
+                "trigger": 1
+              }
+            },
+            "inviteLinkGroupTypeV2": 0
+          },
+          "messageContextInfo": {
+            "threadId": [],
+            "deviceListMetadata": {
+              "senderKeyIndexes": [],
+              "recipientKeyIndexes": [],
+              "senderKeyHash": {
+                "redacted_binary": true,
+                "byte_length": 10,
+                "sha256": "[FIXTURE_ONLY_DIGEST:sender_key_hash]"
+              },
+              "senderTimestamp": {
+                "low": 946684700,
+                "high": 0,
+                "unsigned": true
+              },
+              "senderAccountType": 0,
+              "receiverAccountType": 0,
+              "recipientKeyHash": {
+                "redacted_binary": true,
+                "byte_length": 10,
+                "sha256": "[FIXTURE_ONLY_DIGEST:recipient_key_hash]"
+              },
+              "recipientTimestamp": {
+                "low": 946684750,
+                "high": 0,
+                "unsigned": true
+              }
+            },
+            "deviceListMetadataVersion": 2,
+            "messageSecret": "[REDACTED_SECRET]",
+            "limitSharingV2": {
+              "trigger": 0,
+              "initiatedByMe": false
+            }
+          }
+        }
+      }
+    ],
+    "type": "notify"
+  }
+}

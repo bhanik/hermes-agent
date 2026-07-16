@@ -1,0 +1,28 @@
+{
+  "schema_version": "hermes.fixture_structural_equivalence.v1",
+  "classification": "PRODUCTION_SHAPED_REDACTED_DERIVATIVE",
+  "derivative_fixture_sha256": "fc35ca85a85a9c2de6e68a78683ebe8f04871f51d8d4e3d794975dbdfca24cbf",
+  "comparison_method": "recursive field-path and JSON-type comparison with approved value substitutions",
+  "outer_wrapper_equal": true,
+  "field_presence_equal": true,
+  "field_absence_equal": true,
+  "field_types_equal": true,
+  "array_lengths_equal": true,
+  "preview_structure_equal": true,
+  "thumbnail_presence_structure_equal": true,
+  "timestamp_shapes_equal": true,
+  "constraint_text_shape_equal": true,
+  "canonicalization_relationship_equal": true,
+  "allowed_value_substitution_categories": [
+    "classification_and_provenance_labels",
+    "public_source_urls",
+    "timestamps",
+    "message_and_participant_identifiers",
+    "display_name",
+    "binary_digests",
+    "capture_nonce",
+    "origin_library_version"
+  ],
+  "original_values_in_report": false,
+  "original_hashes_in_report": false
+}

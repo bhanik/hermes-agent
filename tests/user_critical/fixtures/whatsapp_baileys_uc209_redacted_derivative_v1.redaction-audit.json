@@ -1,0 +1,22 @@
+{
+  "schema": "hermes.repository_safe_derivative_redaction_audit.v1",
+  "classification": "PRODUCTION_SHAPED_REDACTED_DERIVATIVE",
+  "derivative_fixture_sha256": "fc35ca85a85a9c2de6e68a78683ebe8f04871f51d8d4e3d794975dbdfca24cbf",
+  "identifier_placeholders": 5,
+  "secrets_removed": 1,
+  "binaries_represented": 2,
+  "binary_byte_lengths_preserved": 20,
+  "raw_media_absent": true,
+  "private_urls_absent": true,
+  "tracking_query_parameters_in_fixture_input": 2,
+  "opaque_media_locators_absent": true,
+  "opaque_media_query_parameters_absent": true,
+  "strings_truncated": 0,
+  "wrapper_field_paths_preserved": true,
+  "exact_authorized_input_url_absent": true,
+  "real_message_ids_absent": true,
+  "real_identifiers_absent": true,
+  "real_origin_hashes_absent": true,
+  "credentials_tokens_cookies_absent": true,
+  "canonicalization_query_parameters_removed": 2
+}

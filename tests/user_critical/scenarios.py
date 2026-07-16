@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import resource
 import sqlite3
 import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlsplit
 
 import yaml
 
@@ -407,6 +409,357 @@ def _complete_event_metadata(title: str = "Boundary Event") -> PublicMetadata:
     )
 
 
+UC209_DERIVATIVE_FIXTURE_ID = "whatsapp_baileys_uc209_redacted_derivative_v1"
+UC209_DERIVATIVE_CLASSIFICATION = "PRODUCTION_SHAPED_REDACTED_DERIVATIVE"
+
+
+def _sha256_path(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _replay_uc209_bridge(repo: Path, fixture_path: Path) -> tuple[dict, float]:
+    started = time.perf_counter()
+    completed = subprocess.run(
+        [
+            "node",
+            str(repo / "tests/user_critical/baileys_fixture_replay.mjs"),
+            str(fixture_path),
+        ],
+        cwd=repo,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    return json.loads(completed.stdout), elapsed_ms
+
+
+def _uc209_http_fixture_fetcher(metrics: dict, canonical_url: str):
+    document = """
+    <meta property="og:title" content="Disposable Community Event">
+    <script type="application/ld+json">
+    {"@context":"https://schema.org","@type":"Event",
+     "name":"Disposable Community Event",
+     "startDate":"2026-07-18T11:00:00-07:00",
+     "endDate":"2026-07-18T20:00:00-07:00",
+     "location":{"name":"Dolly Park","address":{"streetAddress":"6201 Lafayette Ave","addressLocality":"Newark","addressRegion":"CA"}}}
+    </script>
+    """
+
+    def fetch(url: str) -> PublicFetchResult:
+        started = time.perf_counter()
+        metrics["external_request_count"] += 1
+        assert url == canonical_url
+        metadata = parse_public_metadata_html(document, url)
+        metrics["bounded_fetch_ms"] += (time.perf_counter() - started) * 1000
+        return PublicFetchResult("accessible", metadata)
+
+    return fetch
+
+
+async def _run_uc209_boundary(
+    tmp_path: Path,
+    *,
+    fixture_path: Path | None = None,
+    classification_path: Path | None = None,
+    audit_path: Path | None = None,
+) -> dict:
+    from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
+
+    repo = Path(__file__).resolve().parents[2]
+    if fixture_path is None:
+        fixture_path = (
+            repo
+            / "tests/user_critical/fixtures"
+            / f"{UC209_DERIVATIVE_FIXTURE_ID}.capture.json"
+        )
+    fixture_path = fixture_path.resolve()
+    if classification_path is None:
+        classification_path = fixture_path.with_name(
+            f"{UC209_DERIVATIVE_FIXTURE_ID}.classification.json"
+        )
+    if audit_path is None:
+        audit_path = fixture_path.with_name(
+            f"{UC209_DERIVATIVE_FIXTURE_ID}.redaction-audit.json"
+        )
+    fixture_sha256 = _sha256_path(fixture_path)
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    classification = json.loads(classification_path.read_text(encoding="utf-8"))
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    fixture_metadata = fixture["fixture_metadata"]
+    if classification["decision"] == "approved_production_shaped_replay":
+        evidence_classification = "PRODUCTION_SHAPED_REPLAY"
+        assert classification["production_shaped"] is True
+        assert classification["synthetic"] is False
+        assert classification["source_capture_sha256"] == fixture_sha256
+        assert (
+            _sha256_path(audit_path) == classification["source_redaction_audit_sha256"]
+        )
+        assert audit["fixture_sha256"] == fixture_sha256
+        assert audit["authorized_input_url_preserved"] is True
+        assert (
+            audit["authorized_input_url_sha256"]
+            == classification["authorized_input_url_sha256"]
+        )
+        assert audit["canonical_url_sha256"] == classification["canonical_url_sha256"]
+        assert audit["binary_bytes_removed"] == 20
+        assert audit["opaque_media_locators_redacted"] == 0
+    else:
+        evidence_classification = UC209_DERIVATIVE_CLASSIFICATION
+        assert classification["decision"] == "approved_repository_safe_derivative"
+        assert classification["classification"] == UC209_DERIVATIVE_CLASSIFICATION
+        assert classification["derivative_fixture_sha256"] == fixture_sha256
+        assert classification["production_shaped"] is False
+        assert classification["synthetic"] is True
+        assert classification["derived_from_reviewed_production_shaped_capture"] is True
+        assert classification["source_capture_sha256_omitted"] is True
+        assert classification["source_redaction_audit_sha256_omitted"] is True
+        assert classification["exact_origin_values_omitted"] is True
+        assert audit["classification"] == UC209_DERIVATIVE_CLASSIFICATION
+        assert audit["derivative_fixture_sha256"] == fixture_sha256
+        assert audit["binary_byte_lengths_preserved"] == 20
+        assert audit["opaque_media_locators_absent"] is True
+        assert audit["real_origin_hashes_absent"] is True
+    canonical_url = fixture_metadata["canonical_url"]
+    authorized_input_url = fixture_metadata["authorized_input_url"]
+    if evidence_classification == UC209_DERIVATIVE_CLASSIFICATION:
+        assert canonicalize_public_url(authorized_input_url) == canonical_url
+    assert fixture_metadata["authorized_input_url"] != fixture_metadata["canonical_url"]
+    assert len(parse_qsl(urlsplit(authorized_input_url).query)) == 2
+    canonical_parts = urlsplit(canonical_url)
+    assert canonical_parts.scheme == "https"
+    assert canonical_parts.hostname == "www.instagram.com"
+    assert canonical_parts.path.startswith("/p/")
+    assert canonical_parts.query == canonical_parts.fragment == ""
+    relationship = fixture_metadata["authorized_url_relationship"]
+    assert relationship["canonical_derived_from_authorized_input"] is True
+    assert relationship["canonicalization"].startswith("remove_tracking")
+    assert relationship["query_parameters_removed"] == 2
+    raw_fixture_text = fixture_path.read_text(encoding="utf-8")
+    captured_message = fixture["payload"]["messages"][0]
+    for redacted_value in (
+        captured_message["pushName"],
+        captured_message["key"]["remoteJid"],
+        captured_message["key"]["remoteJidAlt"],
+        captured_message["key"]["id"],
+        captured_message["key"]["participant"],
+    ):
+        assert redacted_value.startswith("[") and redacted_value.endswith("]")
+    assert captured_message["message"]["messageContextInfo"]["messageSecret"] == (
+        "[REDACTED_SECRET]"
+    )
+    assert fixture_metadata["raw_media_persisted"] is False
+    for forbidden in (
+        "thumbnailDirectPath",
+        "directPath",
+        "jpegThumbnail",
+        "raw_thumbnail_bytes",
+        "@s.whatsapp.net",
+        "@lid",
+        '"cookie"',
+        '"credential"',
+        '"token"',
+        '"password"',
+        '"authorization"',
+        "_nc_sid",
+        '"ccb"',
+        '"oh"',
+        '"oe"',
+    ):
+        assert forbidden.casefold() not in raw_fixture_text.casefold()
+    payload_text = json.dumps(fixture["payload"], sort_keys=True)
+    assert "utm_source=" not in payload_text
+    assert "igsh=" not in payload_text
+
+    metrics = {
+        "model_call_count": 0,
+        "tool_call_count": 0,
+        "skill_load_count": 0,
+        "database_read_count": 0,
+        "database_write_count": 0,
+        "external_request_count": 0,
+        "background_task_count": 0,
+        "firecrawl_call_count": 0,
+        "foreground_vector_rebuild_count": 0,
+        "bounded_fetch_ms": 0.0,
+    }
+    total_started = time.perf_counter()
+    bridge_replay, metrics["bridge_normalization_ms"] = _replay_uc209_bridge(
+        repo, fixture_path
+    )
+    assert bridge_replay["bridge_js_dispatch_verified"] is True
+    assert bridge_replay["fixture_metadata"] == fixture_metadata
+    bridge_event = bridge_replay["bridge_event"]
+    assert bridge_event["nativeType"] == "extendedTextMessage"
+    assert bridge_event["hasMedia"] is False
+    assert bridge_event["mediaUrls"] == []
+    assert bridge_event["linkPreview"]["provenance"] == (
+        "whatsapp_baileys_matched_text"
+    )
+    assert bridge_event["linkPreview"]["description_is_preview_evidence"] is False
+    assert bridge_event["linkPreview"]["thumbnail_present"] is False
+    assert bridge_event["linkPreview"]["thumbnail_path"] == ""
+    assert bridge_event["linkPreview"]["thumbnail_sha256"] == ""
+    assert canonical_url in bridge_event["body"]
+    assert (
+        "Do not create a calendar\n  event, reminder or background task."
+        in (bridge_event["body"])
+    )
+
+    inbound = WhatsAppAdapter(
+        PlatformConfig(
+            enabled=True,
+            typing_indicator=False,
+            extra={
+                "dm_policy": "pairing",
+                "session_path": str(tmp_path / "whatsapp-session"),
+            },
+        )
+    )
+    adapter_started = time.perf_counter()
+    event = await inbound._build_message_event(bridge_event)
+    metrics["python_adapter_ms"] = (time.perf_counter() - adapter_started) * 1000
+    assert event is not None
+    assert event.text == bridge_event["body"]
+    assert event.metadata["link_preview"]["canonical_url"] == canonical_url
+    assert event.metadata["link_preview"]["provenance"] == (
+        "whatsapp_baileys_matched_text"
+    )
+    assert event.metadata["link_preview"]["thumbnail_present"] is False
+    assert "thumbnail_path" not in event.metadata["link_preview"]
+    assert "thumbnail_sha256" not in event.metadata["link_preview"]
+
+    social_started = time.perf_counter()
+    normalized = normalize_social_source(event)
+    metrics["social_normalization_ms"] = (time.perf_counter() - social_started) * 1000
+    assert normalized.platform == "instagram"
+    assert normalized.canonical_url == canonical_url
+    assert normalized.native_preview["provenance"] == ("whatsapp_baileys_matched_text")
+
+    routing_started = time.perf_counter()
+    constraints = parse_negative_constraints(event.text)
+    assert constraints["no_calendar"] is True
+    assert constraints["no_reminder"] is True
+    assert constraints["no_background"] is True
+    assert filter_requested_actions(
+        ["extract", "research", "calendar_create", "create_reminder"], constraints
+    ) == ["extract"]
+    work = classify_social_work(
+        event.text,
+        routing_classification="url_plus_actionable_instruction",
+        typed_actions=["extract"],
+        meaningful_source_evidence=True,
+    )
+    metrics["routing_ms"] = (time.perf_counter() - routing_started) * 1000
+    assert work.classification == FOREGROUND_BOUNDED
+
+    outbound = CriticalBoundaryAdapter()
+    captures: list[tuple[str, str]] = []
+    runner = object.__new__(GatewayRunner)
+    runner._adapter_for_source = lambda _source: outbound
+    runner._session_key_for_source = lambda _source: "uc209-redacted-session"
+    runner._capture_public_metadata_source = lambda url, title: (
+        captures.append((url, title)) or True
+    )
+    runner._public_metadata_fetcher = _uc209_http_fixture_fetcher(
+        metrics, canonical_url
+    )
+
+    async def deterministic_handler(inbound_event):
+        started = time.perf_counter()
+        response = await runner._maybe_handle_deterministic_public_event_extraction(
+            inbound_event
+        )
+        metrics["deterministic_extraction_ms"] = (time.perf_counter() - started) * 1000
+        return response
+
+    outbound.set_message_handler(deterministic_handler)
+    event.message_id = bridge_event["messageId"]
+    delivery_started = time.perf_counter()
+    await asyncio.wait_for(
+        outbound._process_message_background(event, "uc209-redacted-session"),
+        timeout=2.0,
+    )
+    metrics["time_to_fake_outbound_delivery_ms"] = (
+        time.perf_counter() - delivery_started
+    ) * 1000
+    metrics["finalization_and_delivery_ms"] = max(
+        0.0,
+        metrics["time_to_fake_outbound_delivery_ms"]
+        - metrics["deterministic_extraction_ms"],
+    )
+    metrics["total_boundary_ms"] = (time.perf_counter() - total_started) * 1000
+    metrics["peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+    assert metrics["external_request_count"] == 1
+    assert len(outbound.delivery_ledger) == 1
+    delivery = outbound.delivery_ledger[0]
+    assert delivery["success"] is True
+    assert delivery["content"].startswith("Title: Disposable Community Event")
+    assert "Date: July 18, 2026" in delivery["content"]
+    assert "Time: 11:00 AM–8:00 PM" in delivery["content"]
+    assert "Location: Dolly Park, 6201 Lafayette Ave, Newark, CA" in delivery["content"]
+    assert (
+        "No calendar event, reminder, or background task was created or started."
+        in (delivery["content"])
+    )
+    assert len(captures) == 1
+    assert captures[0][0] == canonical_url
+    assert outbound.processing[-1][2] == ProcessingOutcome.SUCCESS
+    assert not hasattr(runner, "_social_research_task_store")
+    assert not hasattr(runner, "_running_agents")
+    assert not (tmp_path / "calendar.sqlite3").exists()
+    assert not (tmp_path / "reminders.sqlite3").exists()
+    assert metrics["model_call_count"] == 0
+    assert metrics["tool_call_count"] == 0
+    assert metrics["skill_load_count"] == 0
+    assert metrics["background_task_count"] == 0
+    assert metrics["firecrawl_call_count"] == 0
+    assert metrics["foreground_vector_rebuild_count"] == 0
+    assert metrics["total_boundary_ms"] < 2000
+    metrics["fixture_sha256"] = fixture_sha256
+    metrics["fixture_classification"] = evidence_classification
+    metrics["behavior_signature"] = {
+        "bridge_native_type": bridge_event["nativeType"],
+        "bridge_has_media": bridge_event["hasMedia"],
+        "bridge_media_count": len(bridge_event["mediaUrls"]),
+        "preview_provenance": bridge_event["linkPreview"]["provenance"],
+        "preview_thumbnail_present": bridge_event["linkPreview"]["thumbnail_present"],
+        "normalized_platform": normalized.platform,
+        "normalized_canonicalization": {
+            "scheme": canonical_parts.scheme,
+            "host": canonical_parts.hostname,
+            "path_shape": "/p/<fixture-value>/",
+            "query_empty": canonical_parts.query == "",
+            "fragment_empty": canonical_parts.fragment == "",
+            "input_query_parameters_removed": relationship["query_parameters_removed"],
+        },
+        "constraints": {
+            "no_calendar": constraints["no_calendar"],
+            "no_reminder": constraints["no_reminder"],
+            "no_background": constraints["no_background"],
+        },
+        "work_classification": work.classification,
+        "delivery_attempts": len(outbound.delivery_ledger),
+        "delivery_success": delivery["success"],
+        "delivery_content": delivery["content"],
+        "processing_outcome": outbound.processing[-1][2].value,
+        "link_curator_capture_count": len(captures),
+        "model_calls": metrics["model_call_count"],
+        "tool_calls": metrics["tool_call_count"],
+        "skill_loads": metrics["skill_load_count"],
+        "database_reads": metrics["database_read_count"],
+        "database_writes": metrics["database_write_count"],
+        "background_tasks": metrics["background_task_count"],
+        "calendar_database_created": (tmp_path / "calendar.sqlite3").exists(),
+        "reminder_database_created": (tmp_path / "reminders.sqlite3").exists(),
+    }
+    return metrics
+
+
 class CriticalBoundaryAdapter(BasePlatformAdapter):
     def __init__(self):
         super().__init__(
@@ -632,6 +985,10 @@ def _run_social(workflow_id: str, tmp_path: Path, monkeypatch) -> None:
         assert source.normalized_source_type == "single_post"
         assert source.canonical_url == "https://events.example.org/night-out"
         assert source.completeness["subject_status"] == "identified"
+        return
+    if workflow_id == "UC-209":
+        metrics = asyncio.run(_run_uc209_boundary(tmp_path))
+        assert metrics["time_to_fake_outbound_delivery_ms"] < 1000
         return
     if workflow_id == "UC-210":
         result = extract_public_event_request(
@@ -1279,6 +1636,14 @@ def _run_home_assistant(workflow_id: str, tmp_path: Path, monkeypatch) -> None:
 
 
 def run_workflow(workflow_id: str, tmp_path: Path, monkeypatch) -> None:
+    async def inline_to_thread(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    # The release-gate harness prohibits external I/O and supplies local fake
+    # dependencies. Keep those callables inline so interpreter executor
+    # shutdown cannot dominate or deadlock deterministic workflow results.
+    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
+
     number = int(workflow_id.split("-", 1)[1])
     if number < 100:
         _run_routing(workflow_id, tmp_path)

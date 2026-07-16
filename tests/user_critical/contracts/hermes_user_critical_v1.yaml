@@ -1,5 +1,5 @@
 schema_version: hermes.user-critical.v1
-contract_version: 1.1.0
+contract_version: 1.2.0
 policy: >-
   No feature, refactor, routing, model, state-migration, delivery, or platform
   change may activate when it breaks a BLOCKING_CRITICAL workflow.
@@ -239,9 +239,20 @@ workflows:
     required_side_effects: [normalized evidence, bounded direct handling]
     forbidden_side_effects: [platform_specific_assumption, background_handoff, external_network, production_state_write]
 
-  # UC-209 is intentionally not represented by a synthetic approximation.
-  # It remains a blocking qualification gap until an authorized disposable
-  # public post produces a reviewed production-shaped Baileys replay fixture.
+  - <<: *blocking_critical
+    id: UC-209
+    mode: social
+    user_intent: WhatsApp event-fact extraction without mutation
+    representative_input: repository-safe structurally equivalent Baileys messages.upsert redacted derivative; activation additionally replays the separately retained local exact reviewed capture
+    required_owner: deterministic_public_metadata
+    forbidden_owners: [normal_agent, background_worker]
+    required_side_effects: [one fake outbound delivery attempt, one recorded delivery result, at most one deferred Link Curator capture]
+    forbidden_side_effects: [model_call, tool_call, unrelated_skill_load, calendar_mutation, reminder_create, research_enqueue, foreground_vector_rebuild, firecrawl, external_network, production_state_write]
+    expected_acknowledgment: none
+    expected_completion: one factual four-field response or one visible bounded failure
+    required_evidence: [PRODUCTION_SHAPED_REPLAY in local release evidence, PRODUCTION_SHAPED_REDACTED_DERIVATIVE in repository, immutable reviewed local capture hash, exact-to-derivative structural equivalence, equal normalized behavior signatures, bridge.js dispatch, bridge_helpers.js extraction, Python WhatsApp adapter, social normalization, deterministic routing, gateway finalization, fake outbound adapter, delivery ledger]
+    privacy: reviewed capture contains no raw media, clear-text display name, phone, JID, LID, token, credential, cookie, opaque media locator, or unredacted message identifier
+    dependencies: [python, pytest, node, reviewed Baileys fixture]
 
   - <<: *blocking_critical
     id: UC-210
