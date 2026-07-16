@@ -9,20 +9,13 @@ import pytest
 
 import gateway.run as gateway_run
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.platforms.base import (
-    BasePlatformAdapter,
-    MessageEvent,
-    ProcessingOutcome,
-    SendResult,
-)
+from gateway.platforms.base import BasePlatformAdapter, MessageEvent, ProcessingOutcome, SendResult
 from gateway.session import SessionEntry, SessionSource, build_session_key
 
 
 class CaptureSlackAdapter(BasePlatformAdapter):
     def __init__(self):
-        super().__init__(
-            PlatformConfig(enabled=True, token="fake-token"), Platform.SLACK
-        )
+        super().__init__(PlatformConfig(enabled=True, token="fake-token"), Platform.SLACK)
         self.sent = []
         self.processing_hooks = []
 
@@ -33,12 +26,14 @@ class CaptureSlackAdapter(BasePlatformAdapter):
         return None
 
     async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
-        self.sent.append({
-            "chat_id": chat_id,
-            "content": content,
-            "reply_to": reply_to,
-            "metadata": metadata,
-        })
+        self.sent.append(
+            {
+                "chat_id": chat_id,
+                "content": content,
+                "reply_to": reply_to,
+                "metadata": metadata,
+            }
+        )
         return SendResult(success=True, message_id="slack-1")
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
@@ -50,9 +45,7 @@ class CaptureSlackAdapter(BasePlatformAdapter):
     async def on_processing_start(self, event: MessageEvent) -> None:
         self.processing_hooks.append(("start", event.message_id))
 
-    async def on_processing_complete(
-        self, event: MessageEvent, outcome: ProcessingOutcome
-    ) -> None:
+    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         self.processing_hooks.append(("complete", event.message_id, outcome))
 
 
@@ -161,29 +154,16 @@ def test_interrupted_or_failed_turns_are_not_classified_hidden():
     for key in ("interrupted", "failed"):
         agent_result = _make_incomplete_result()
         agent_result[key] = True
-        assert not gateway_run._is_gateway_hidden_reasoning_incomplete_turn(
-            agent_result
-        )
+        assert not gateway_run._is_gateway_hidden_reasoning_incomplete_turn(agent_result)
 
 
 @pytest.mark.asyncio
-async def test_incomplete_codex_turn_delivers_safe_failure_to_slack(
-    monkeypatch, tmp_path
-):
-    async def inline_to_thread(function, /, *args, **kwargs):
-        return function(*args, **kwargs)
-
+async def test_incomplete_codex_turn_delivers_safe_failure_to_slack(monkeypatch, tmp_path):
     adapter = CaptureSlackAdapter()
     runner = _make_runner(adapter)
 
-    # The session store in this boundary test is an isolated synchronous fake.
-    # Keep its off-loop calls deterministic instead of depending on an executor
-    # handoff that is unrelated to the transport contract under test.
-    monkeypatch.setattr(asyncio, "to_thread", inline_to_thread)
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
-    monkeypatch.setattr(
-        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"}
-    )
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
     monkeypatch.setattr(
         "agent.model_metadata.get_model_context_length",
         lambda *_args, **_kwargs: 100,
@@ -207,10 +187,7 @@ async def test_incomplete_codex_turn_delivers_safe_failure_to_slack(
     # The safe transport failure is delivered, but it is not model content and
     # must not be written back into the conversational assistant transcript.
     assert transcript_roles == ["session_meta", "user"]
-    assert (
-        runner.session_store.append_to_transcript.call_args_list[1].args[1]["content"]
-        == "hello"
-    )
+    assert runner.session_store.append_to_transcript.call_args_list[1].args[1]["content"] == "hello"
     assert adapter.processing_hooks == [
         ("start", "m-1"),
         ("complete", "m-1", ProcessingOutcome.SUCCESS),
